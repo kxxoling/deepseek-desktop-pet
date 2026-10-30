@@ -1,0 +1,16 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+
+PackageIdentifier: kxxoling.ds-pet
+PackageVersion: 0.3.0
+PackageLocale: en-US
+Publisher: kxxoling
+PackageName: ds-pet
+# Required by winget. Fill in the project's license once it is decided.
+License: REPLACE_WITH_LICENSE
+ShortDescription: Cross-platform desktop pet in a transparent always-on-top window
+Description: A desktop pet that lives in a transparent, always-on-top window. It is written in Rust and drawn pixel by pixel, so there is no black rectangle behind the pet.
+PackageUrl: https://github.com/kxxoling/deepseek-desktop-pet
+Tags:
+  - desktop-pet
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

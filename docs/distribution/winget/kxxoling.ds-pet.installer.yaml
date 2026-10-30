@@ -1,0 +1,17 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+
+PackageIdentifier: kxxoling.ds-pet
+PackageVersion: 0.3.0
+InstallerType: zip
+NestedInstallerType: portable
+NestedInstallerFiles:
+  - RelativeFilePath: ds-pet.exe
+# Keep the extracted directory on PATH instead of a symlink: ds-pet loads its assets from the directory next to the executable.
+ArchiveBinariesDependOnPath: true
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/kxxoling/deepseek-desktop-pet/releases/download/v0.3.0/ds-pet-0.3.0-windows-x64.zip
+    # SHA-256 of the Windows zip, from the release's checksums file
+    InstallerSha256: REPLACE_WITH_SHA256_FROM_RELEASE
+ManifestType: installer
+ManifestVersion: 1.9.0

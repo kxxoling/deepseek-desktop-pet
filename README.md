@@ -12,6 +12,21 @@
 - 托盘：全部窗口关闭后保活，可随时召回
 - 日志落盘（含 panic 与 backtrace），菜单「打开日志文件夹」一键定位，可作为 issue 附件
 
+## 下载与首次运行
+
+从 [Releases](https://github.com/kxxoling/deepseek-desktop-pet/releases) 下载对应平台的压缩包解压即可，
+也可以用包管理器安装：`brew install --cask kxxoling/tap/ds-pet`（macOS，仅 Apple 芯片）
+或 `winget install kxxoling.ds-pet`（Windows）。
+
+应用未做代码签名，首次运行系统会多问一句：
+
+- **macOS**：双击提示「无法验证开发者」时，右键点应用选「打开」，或在系统设置 → 隐私与安全性里点「仍要打开」；也可以终端执行
+  `xattr -d com.apple.quarantine /Applications/ds-pet.app`
+- **Windows**：SmartScreen 弹「已保护你的电脑」时，点「更多信息」→「仍要运行」
+
+用 Homebrew 装的版本带有隔离属性，首次运行同样要在系统设置 → 隐私与安全性里点「仍要打开」。
+清单模板见 [docs/distribution/](docs/distribution/)。
+
 ## 构建与运行
 
 ```bash
