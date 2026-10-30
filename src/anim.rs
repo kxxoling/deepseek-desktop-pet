@@ -3,7 +3,7 @@
 //! - Idle：idle 片段循环，每 20–40s 触发随机事件（穿插转身 / 行走 / 随机动画）
 //! - OneShot：单次片段播完回 Idle（可携带后续计划）
 //! - Drag：drag 片段循环（拖拽中与松手惯性）
-//! - Walk：move 片段循环，窗口按步幅曲线位移（速度 = stride/圈时长，步态不打滑）
+//! - Walk：move 片段循环，窗口按步幅曲线位移（速度 = 步幅/圈时长，步态不打滑）
 //!
 //! events 类片段不参与自主调度，需要时通过 [`Anim::trigger_clip`] 触发播放。
 
@@ -19,7 +19,7 @@ const RANDOM_EVERY_MAX: f64 = 40.0;
 pub const WALK_PROB: f64 = 0.4;
 /// 随机事件中穿插 turn 片段的概率（无 turn 资产时不生效）
 pub const TURN_IDLE_PROB: f64 = 0.15;
-/// 播放速率范围（config `playback_speed`，越界钳制）
+/// 播放速率范围（config `playback_speed`，超出时取边界值）
 pub const SPEED_MIN: f64 = 1.0;
 pub const SPEED_MAX: f64 = 2.0;
 
@@ -83,7 +83,7 @@ pub enum Mode {
     OneShot,
     /// 拖拽中或松手惯性滑行
     Drag,
-    /// 行走：clip 每循环一圈位移 stride px
+    /// 行走：clip 每循环一圈位移步幅 px
     Walk {
         dir: WalkDir,
         remaining_loops: u32,
@@ -116,9 +116,9 @@ pub struct Anim {
     next_frame_at: Option<Instant>,
     /// 下次随机事件时刻（仅 Idle 态有效）
     pub next_event_at: Instant,
-    /// 后台加载中的目标 clip（到货即切到它的 `ClipFrames`）
+    /// 后台加载中的目标 clip（加载完成后立即切到它的 `ClipFrames`）
     queued: Option<ClipId>,
-    /// 单次片段播完后的后续计划；切片段即作废
+    /// 单次片段播完后的后续计划；切换片段即作废
     pending: Option<Plan>,
     /// `trigger_clip` 的候选片段池，首帧直接共享库里的缓存
     event_clips: Vec<(ClipId, Arc<Frame>)>,
@@ -156,7 +156,7 @@ pub fn sched_snapshot(lib: &Library) -> SchedSnapshot {
     }
 }
 
-/// 调度计划：window 侧按此逐项执行剪辑切换
+/// 调度计划：window 侧按此逐项执行片段切换
 #[derive(Debug, PartialEq)]
 pub enum Plan {
     /// 回到 Idle
@@ -169,7 +169,7 @@ pub enum Plan {
     Walk { loops: u32 },
 }
 
-/// Idle 随机事件决策，随机值由调用方注入；无 turn 资产时行为与之前一致
+/// Idle 随机事件决策，随机值由调用方注入；无 turn 资产时不会产生 `TurnThen`
 pub fn plan_idle_event(
     snap: &SchedSnapshot,
     roll_event: f64,
@@ -250,7 +250,7 @@ impl Anim {
         self.mode = mode;
         self.mirrored = mirrored;
         self.next_frame_at = Some(Instant::now() + self.frame_interval());
-        // 任何剪辑切换都使既有的后续计划与待播触发作废
+        // 任何片段切换都使既有的后续计划与待播触发作废
         self.pending = None;
         self.pending_trigger = None;
     }
@@ -281,7 +281,7 @@ impl Anim {
             + std::time::Duration::from_secs_f64(rand_range(RANDOM_EVERY_MIN, RANDOM_EVERY_MAX));
     }
 
-    /// 后台加载到货。返回 true 表示当前显示的正是该 clip（应继续播放）。
+    /// 后台加载完成。返回 true 表示当前显示的正是该 clip（应继续播放）。
     pub fn on_clip_loaded(&mut self, id: &ClipId, frames: Arc<ClipFrames>) -> bool {
         if self.queued.as_ref().is_some_and(|q| q == id)
             || (self.clip == *id && self.frames.is_none())
@@ -313,12 +313,9 @@ impl Anim {
         random_pick(&cands).copied()
     }
 
-    /// 触发播放一个 events 类片段，这是其他功能点播动画的标准入口：只调用
-    /// 这个接口，不要直接改动画状态机的内部。spec 为类名或「类/子分类」，
-    /// 在候选池内随机选一个。
+    /// 触发播放一个 events 类片段，这是其他功能点播动画的标准入口：只调用这个接口，不要直接改动画状态机的内部。spec 为类名或「类/子分类」，在候选池内随机选一个。
     ///
-    /// 受理规则：待机或播放单次片段时立即切换；行走中则等当前这圈走完；
-    /// 拖拽中直接拒绝并返回 false。没有匹配的候选时同样返回 false。
+    /// 受理规则：待机或播放单次片段时立即切换；行走中则等当前这圈走完；拖拽中直接拒绝并返回 false。没有匹配的候选时同样返回 false。
     #[allow(dead_code)]
     pub fn trigger_clip(&mut self, spec: &str) -> bool {
         let Some((id, first)) = self.pick_event_clip(spec).cloned() else {
@@ -366,7 +363,7 @@ impl Anim {
         self.next_frame_at
     }
 
-    /// 设置播放速率，越界钳制到 1.0–2.0
+    /// 设置播放速率，超出 1.0–2.0 时取边界值
     pub fn set_speed(&mut self, speed: f64) {
         self.speed = speed.clamp(SPEED_MIN, SPEED_MAX);
     }
@@ -506,7 +503,7 @@ mod state_tests {
         assert_eq!(a.frame_len(), 1);
         assert_eq!(a.current_frame()[0], 9); // 首帧兜底
         assert!(a.mirrored);
-        // 排队的 clip 到货后接管
+        // 排队的 clip 加载完成后接管
         assert!(a.on_clip_loaded(&ClipId(Arc::from("random/y")), frames_n(2)));
         assert!(a.is_loaded());
         assert_eq!(a.frame_len(), 2);

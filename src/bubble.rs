@@ -1,11 +1,11 @@
 //! 气泡：在宠物上方显示一条文字消息，超时自动关闭。
-//! 纯逻辑（队列、分页、定位、光栅化）在本文件；窗口创建与渲染接线在 `bubble_window.rs`。
+//! 纯逻辑（队列、分页、定位、光栅化）在本文件；窗口的创建与渲染在 `bubble_window.rs`。
 
 /// 气泡显示时长（秒）
 pub const BUBBLE_DURATION_SECS: f64 = 5.0;
-/// 气泡最大宽度（逻辑点）
+/// 气泡最大宽度（逻辑像素）
 pub const BUBBLE_MAX_WIDTH: f64 = 280.0;
-/// 气泡内边距（逻辑点）
+/// 气泡内边距（逻辑像素）
 pub const BUBBLE_PADDING: f64 = 12.0;
 /// 每页最多显示的行数（超出分页）
 pub const BUBBLE_LINES_PER_PAGE: usize = 5;
@@ -43,7 +43,7 @@ pub enum BubbleMedia {
     Image(Vec<u8>),
 }
 
-/// 队列里的一条（带序号，同优先级按 FIFO）
+/// 队列里的一条记录（带序号，同优先级按 FIFO）
 #[derive(Debug, Clone)]
 struct Queued<T> {
     item: T,
@@ -215,7 +215,7 @@ pub fn pad_to_height(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
 
 // ---------- 配图 ----------
 
-/// 图片的显示尺寸：较长边缩到基准尺寸再乘配置系数（系数超出 0.5–3.0 时按边界值），宽高比保持不变
+/// 图片的显示尺寸：较长边缩到基准尺寸再乘配置系数（系数超出 0.5–3.0 时取边界值），宽高比保持不变
 pub fn fit_image_size(w: u32, h: u32, scale: f64) -> (u32, u32) {
     let scale = scale.clamp(BUBBLE_IMAGE_SCALE_MIN, BUBBLE_IMAGE_SCALE_MAX);
     let (w, h) = (f64::from(w.max(1)), f64::from(h.max(1)));
@@ -252,7 +252,7 @@ fn scale_bilinear(src: &[u8], sw: u32, sh: u32, tw: u32, th: u32) -> Vec<u8> {
     dst
 }
 
-/// 把 png 解码出的 8-bit 颜色布局统一成 RGBA；调色板图经过解码变换后不会出现，万一出现就按失败处理
+/// 把 png 解码出的 8-bit 颜色格式统一成 RGBA；调色板图经过解码变换后不会出现，万一出现就按失败处理
 fn normalize_rgba(raw: &[u8], ct: png::ColorType) -> Option<Vec<u8>> {
     match ct {
         png::ColorType::Rgba => Some(raw.to_vec()),
@@ -275,8 +275,7 @@ fn normalize_rgba(raw: &[u8], ct: png::ColorType) -> Option<Vec<u8>> {
     }
 }
 
-/// 解码 png 并缩放到给定尺寸（尺寸由调用方先用 `fit_image_size` 算好），
-/// 居中放进带内边距的气泡像素缓冲；背景用与文字气泡相同的半透明白
+/// 解码 png 并缩放到给定尺寸（尺寸由调用方先用 `fit_image_size` 算好），居中放进带内边距的气泡像素缓冲；背景用与文字气泡相同的半透明白
 pub fn render_bubble_image_pixels(png_bytes: &[u8], target: (u32, u32)) -> Option<Vec<u8>> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
     // 展开调色板和透明通道，16-bit 降到 8-bit，让输出统一是 RGBA
@@ -394,7 +393,7 @@ mod tests {
         assert_eq!(fit_image_size(base, base * 2, 1.0), (base / 2, base));
         // 系数乘在两维上
         assert_eq!(fit_image_size(base * 2, base, 2.0), (base * 2, base));
-        // 系数超出范围时按边界值
+        // 系数超出范围时取边界值
         assert_eq!(fit_image_size(100, 50, 10.0), fit_image_size(100, 50, 3.0));
         assert_eq!(fit_image_size(100, 50, 0.0), fit_image_size(100, 50, 0.5));
     }

@@ -1,11 +1,9 @@
 //! `Library`：clip 索引 + 首帧常驻缓存 + 活跃 clip 懒加载。
 //!
-//! 全量帧解码后约 3.6GB，禁止整包载入：启动只缓存各 clip 首帧（约 24MB），
-//! 活跃 clip 后台加载、多窗共享 Arc、引用计数驱逐（最后一个窗口切走即释放）。
+//! 全量帧解码后约 3.6GB，禁止整包载入：启动只缓存各 clip 首帧（约 24MB），活跃 clip 后台加载、多窗共享 Arc、引用计数驱逐（最后一个窗口切走即释放）。
 //! 帧存储用单块连续缓冲，释放时整块归还。
 //!
-//! 帧文件格式（优先）`clip.zst`：zstd 压缩的连续 RGBA 帧流，运行时仅解压；
-//! 回退 `f0000.png..`：PNG 序列逐帧解码。
+//! 帧文件格式（优先）`clip.zst`：zstd 压缩的连续 RGBA 帧流，运行时仅解压；回退 `f0000.png..`：PNG 序列逐帧解码。
 
 use std::{
     collections::{HashMap, HashSet},
@@ -19,7 +17,7 @@ pub const FRAME_W: u32 = 320;
 pub const FRAME_H: u32 = 180;
 pub const FRAME_BYTES: usize = (FRAME_W * FRAME_H * 4) as usize;
 pub const FPS: f64 = 15.0;
-/// 源素材帧率（`move_strides` 的 curve 按 24fps 帧号标定，重采样用）
+/// 源素材帧率（`move_strides` 的曲线按 24fps 帧号标定，重采样用）
 pub const SRC_FPS: f64 = 24.0;
 /// 帧时长
 pub const FRAME_DUR: std::time::Duration = std::time::Duration::from_nanos(1_000_000_000 / 15);
@@ -38,7 +36,7 @@ pub struct ClipMeta {
     pub id: ClipId,
     /// 一级目录名（idle/move/click/drag/random/events/turn）
     pub category: Arc<str>,
-    /// clip 名（目录名，不含扩展），`move_strides` / `text_clips` 按名匹配
+    /// clip 名（目录名，不含扩展名），`move_strides` / `text_clips` 按名匹配
     pub name: Arc<str>,
     /// PNG 帧序列（`f0000.png..`，`zst` 缺失时回退）
     pub files: Vec<PathBuf>,
@@ -67,7 +65,7 @@ impl ClipFrames {
         self.frame_count
     }
 
-    /// 取第 idx 帧；越界钳制到最后一帧（加载中/竞态时的兜底）
+    /// 取第 idx 帧；idx 越界时取最后一帧（加载中/竞态时的兜底）
     pub fn frame(&self, idx: usize) -> &[u8] {
         let idx = idx.min(self.frame_count.saturating_sub(1));
         &self.data[idx * FRAME_BYTES..(idx + 1) * FRAME_BYTES]
@@ -237,7 +235,7 @@ fn scan_clips(root: &Path, dir: &Path, out: &mut Vec<Arc<ClipMeta>>) {
     }
 }
 
-/// assets/meta 下的三份元数据解析结果
+/// assets/meta 下元数据的解析结果
 struct MetaInfo {
     /// clip 名 -> (步幅 px/圈, 圈内逐帧累计位移曲线 0..1)
     move_strides: HashMap<String, (f64, Vec<f64>)>,
@@ -536,7 +534,7 @@ mod tests {
         assert_eq!(cf.frame(0)[0], 10);
         assert_eq!(cf.frame(1)[0], 20);
 
-        // 元数据：no_mirror / 步幅曲线（_comment 被忽略）/ 包围盒 640→320 等比缩放
+        // 元数据：no_mirror / 步幅曲线（_comment 被忽略）
         assert!(lib.no_mirror("是啊"));
         assert!(!lib.no_mirror("呼吸"));
         let (stride, curve) = lib.move_strides.get("左转奔跑").cloned().unwrap();
@@ -572,7 +570,7 @@ mod tests {
         assert_eq!(cf.frame_count(), 3);
         assert_eq!(cf.frame(0)[0], 10);
         assert_eq!(cf.frame(2)[0], 30);
-        // 越界钳制到最后一帧
+        // 越界时取最后一帧
         assert_eq!(cf.frame(999)[0], 30);
 
         std::fs::remove_dir_all(&root).ok();

@@ -4,7 +4,7 @@ use tray_icon::Icon;
 
 use crate::library::{FRAME_H, FRAME_W};
 
-/// idle 首帧中心裁方 + box 平均降采样为托盘图标
+/// 取 idle 首帧中心的正方形区域，按块求平均降采样成托盘图标
 pub fn tray_icon_from_frame(frame: &[u8]) -> Icon {
     const OUT: u32 = 32;
     // 中心正方形裁剪（320×180 -> 180×180）

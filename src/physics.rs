@@ -1,6 +1,5 @@
-//! 屏幕上宠物的运动与碰撞，纯计算，不依赖窗口或图形库。坐标为屏幕逻辑
-//! 坐标（左上原点，y 轴向下），速度单位是 px/s，时间步长以秒计。速度太快
-//! 时一帧穿过对方的「隧穿」问题暂未处理。
+//! 屏幕上宠物的运动与碰撞，纯计算，不依赖窗口或图形库。坐标为屏幕逻辑坐标（左上原点，y 轴向下），速度单位是 px/s，时间步长以秒计。
+//! 速度太快时一帧穿过对方的「隧穿」问题暂未处理。
 
 #![allow(dead_code)]
 
@@ -13,15 +12,14 @@ pub const GROUND_FRICTION: f64 = 0.75;
 /// 触地时速度低于这个值就视为停稳，从飞行转为静止
 pub const SETTLE_SPEED: f64 = 30.0;
 
-/// 世界边界（屏幕逻辑尺寸）
+/// 世界边界（屏幕的逻辑像素尺寸）
 #[derive(Debug, Clone, Copy)]
 pub struct Bounds {
     pub width: f64,
     pub height: f64,
 }
 
-/// 身体在帧内（320×180）的覆盖范围，矩形近似；默认值取自上游标定数据换算，
-/// 多角色时按角色注入。
+/// 身体在帧内（320×180）的覆盖范围，矩形近似；默认值取自上游标定数据换算，多角色时按角色注入。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BodyBox {
     pub x0: f64,
@@ -59,7 +57,7 @@ pub enum PetState {
 /// 一只宠物在物理世界里的数据
 #[derive(Debug, Clone)]
 pub struct PetBody {
-    /// 窗口左上角位置（逻辑点）
+    /// 窗口左上角位置（逻辑像素）
     pub pos: (f64, f64),
     /// 速度（px/s）
     pub vel: (f64, f64),
@@ -167,7 +165,7 @@ impl World {
         }
     }
 
-    /// 推进一帧：积分、碰撞、越界钳制。相同的输入一定得到相同的输出，没有随机。
+    /// 推进一帧：积分、碰撞，再把越界的宠物拉回屏幕内。相同的输入一定得到相同的输出，没有随机。
     /// 内部按最大速度把一帧拆成多个小步计算，防止高速时一步跨过别的宠物造成穿透
     pub fn step(&mut self, dt: f64) {
         let max_speed = self
@@ -269,7 +267,7 @@ fn collide_pair(a: &mut PetBody, b: &mut PetBody) {
     }
 }
 
-/// 越界钳制与反弹，低速触地转为静止；只作用于飞行中的宠物。
+/// 越界时拉回并反弹，低速触地转为静止；只作用于飞行中的宠物。
 fn clamp_to_bounds(p: &mut PetBody, bounds: Bounds) {
     let r = p.rect();
     if r.x0 < 0.0 {
@@ -544,7 +542,7 @@ mod throw_tests {
 
     #[test]
     fn high_speed_pet_does_not_tunnel_through_resting() {
-        // 一帧位移 200pt，超过身宽 108；不拆成小步会一步跨过静止的宠物
+        // 一帧位移 200 逻辑像素，超过身宽 108；不拆成小步会一步跨过静止的宠物
         let mut w = World::new(BOUNDS);
         let gap = 300.0;
         w.pets.push(PetBody::flying((0.0, 100.0), (6000.0, 0.0)));
@@ -579,7 +577,7 @@ mod slingshot_tests {
 
     #[test]
     fn launches_opposite_to_pull() {
-        // 宠物在 (500, 300)，从 (300, 300) 向左拉 200pt：向右发射
+        // 宠物在 (500, 300)，从 (300, 300) 向左拉 200 逻辑像素：向右发射
         let (vx, vy) = slingshot_launch((500.0, 300.0), (300.0, 300.0));
         approx(vx, 200.0 * SLINGSHOT_GAIN);
         approx(vy, 0.0);
@@ -604,7 +602,7 @@ mod slingshot_tests {
 
     #[test]
     fn half_screen_pull_reaches_cap() {
-        // 半屏拉距（750pt × 8 = 6000）超过封顶，发射速度即为封顶值
+        // 半屏拉距（750 逻辑像素 × 8 = 6000）超过封顶，发射速度即为封顶值
         let (vx, _) = slingshot_launch((0.0, 0.0), (-750.0, 0.0));
         approx(vx, SLINGSHOT_MAX_SPEED);
         let _ = BOUNDS;

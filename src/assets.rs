@@ -17,9 +17,7 @@ pub fn click_sound() -> Option<&'static [u8]> {
     CLICK_SOUND.get_or_init(load_click_sound_file).as_deref()
 }
 
-/// 解析点击音效要播的字节：custom 包用数据目录的自定义音效（click.wav
-/// 优先，其次 custom/ 目录里按 roll 挑一个）；其余包名和找不到自定义
-/// 文件的情况都回退内置音效
+/// 解析点击音效要播的字节：custom 包用数据目录的自定义音效（click.wav 优先，其次 custom/ 目录里按随机值挑一个）；其余包名和找不到自定义文件的情况都回退内置音效
 pub fn click_sound_for(pack: &str, roll: f64) -> Option<Vec<u8>> {
     if pack == "custom"
         && let Some(bytes) = custom_click_sound(roll)
@@ -42,7 +40,7 @@ fn custom_click_sound(roll: f64) -> Option<Vec<u8>> {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n.to_ascii_lowercase().ends_with(".wav"))
         .collect();
-    // read_dir 顺序因平台而异，排序保证 roll 与文件的对应关系稳定
+    // read_dir 顺序因平台而异，排序保证同一个随机值总是对应同一个文件
     names.sort();
     let pick = pick_by_roll(&names, roll)?;
     std::fs::read(root.join("custom").join(pick)).ok()
@@ -104,8 +102,7 @@ mod tests {
 
     #[test]
     fn load_click_sound_file_reads_wav() {
-        // locate_assets_root 读进程环境变量与工作目录，只读用例同样要与改环境的用例串行，
-        // 否则并行时相对路径可能被解析进别的用例的临时目录
+        // locate_assets_root 读进程环境变量与工作目录，只读用例同样要与改环境的用例串行，否则并行时相对路径可能被解析进别的用例的临时目录
         let _guard = ENV_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -256,7 +253,7 @@ mod tests {
         unsafe {
             std::env::set_var("DS_PET_CONFIG", home.join("config.json"));
         }
-        // custom/ 只有一个文件时任意 roll 都选中它
+        // custom/ 只有一个文件时任意随机值都选中它
         assert_eq!(
             click_sound_for("custom", 0.99).as_deref(),
             Some(b"RIFF-two".as_slice())

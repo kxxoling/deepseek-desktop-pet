@@ -1,13 +1,11 @@
-//! 单击/双击/拖拽开始的判定，纯状态机，不依赖窗口系统。判定规则：
-//! 距上次按下不足 `DOUBLE_CLICK_SECS` 的按下算双击；短按且几乎没动算单击。
-//! 失焦只终止拖拽，不清点击状态——快速两次按下之间可能夹着失焦事件，
-//! 清了会误杀双击。光标位置由调用方随事件传入，判定器自己不跟踪。
+//! 单击/双击/拖拽开始的判定，纯状态机，不依赖窗口系统。判定规则：距上次按下不足 `DOUBLE_CLICK_SECS` 的按下算双击；短按且几乎没动算单击。
+//! 失焦只终止拖拽，不清点击状态——快速两次按下之间可能夹着失焦事件，清了会误杀双击。光标位置由调用方随事件传入，判定器自己不跟踪。
 
 use std::time::Instant;
 
 /// 按下后超过此时长，松开不再判单击
 pub const CLICK_SECS: f64 = 0.35;
-/// 两次按下之间的双击窗口
+/// 两次按下之间判定为双击的时限
 pub const DOUBLE_CLICK_SECS: f64 = 0.4;
 /// 松开时位移低于此值（px）才判单击
 pub const CLICK_MOVE_PX: f64 = 6.0;
@@ -17,7 +15,7 @@ pub const CLICK_MOVE_PX: f64 = 6.0;
 pub enum Action {
     /// 单击（短按且未位移）：播 click 动画
     Click,
-    /// 双击窗口内的第二次按下：多开一只
+    /// 双击时限内的第二次按下：多开一只
     DoubleClick,
     /// 普通按下：立即进入拖拽；`offset` 为抓取偏移（按下时的窗口内坐标）
     DragStart { offset: (f64, f64) },
@@ -28,7 +26,7 @@ pub enum Action {
 /// 点击判定状态机（每窗口一份）
 #[derive(Default)]
 pub struct InputState {
-    /// 上一次按下时刻（双击窗口与单击时长的共同基准；松开不重置）
+    /// 上一次按下时刻（双击时限与单击时长的共同基准；松开不重置）
     last_press: Option<Instant>,
     /// 按下时的光标位置（位移判定基准）
     press_pos: (f64, f64),
@@ -37,8 +35,7 @@ pub struct InputState {
 }
 
 impl InputState {
-    /// 左键按下。`pos` 为窗口内逻辑坐标；返回 [`Action::DragStart`] 时
-    /// `offset` 即抓取偏移。
+    /// 左键按下。`pos` 为窗口内逻辑坐标；返回 [`Action::DragStart`] 时 `offset` 即抓取偏移。
     /// `drag_allowed` 为 false（锁定了位置，或仅限 SHIFT 拖动而修饰键没按下）时只记录按压状态、不受理拖拽，单击与双击的判定不受影响。
     pub fn press(&mut self, now: Instant, pos: (f64, f64), drag_allowed: bool) -> Action {
         if let Some(t) = self.last_press
@@ -58,8 +55,7 @@ impl InputState {
         }
     }
 
-    /// 左键松开。无论结果如何都会推进内部状态（清抑制标志），
-    /// 拖拽中的松手由 window 侧据此转入惯性。
+    /// 左键松开。无论结果如何都会推进内部状态（清抑制标志），拖拽中的松手由 window 侧据此转入惯性。
     pub fn release(&mut self, now: Instant, pos: (f64, f64)) -> Action {
         let click = !self.suppress_single
             && self
@@ -180,7 +176,7 @@ mod tests {
     fn drag_disallowed_blocks_dragstart_keeps_click() {
         let t0 = Instant::now();
         let mut s = InputState::default();
-        // 锁定且未按 shift：按下不受理拖拽
+        // 锁定且未按 SHIFT：按下不受理拖拽
         assert_eq!(s.press(t0, (10.0, 10.0), false), Action::None);
         // 短按且没有位移，仍然判为单击
         assert_eq!(
@@ -199,14 +195,14 @@ mod tests {
 
     #[test]
     fn drag_policy_matrix() {
-        // 矩阵含义：(锁定, 仅限shift, 按住了shift) 时拖拽是否受理
+        // 矩阵含义：(锁定, 仅限 SHIFT 拖动, 按住 SHIFT) 时拖拽是否受理
         let cases = [
             (false, false, false, true), // 两个开关都关：普通拖拽
-            (false, false, true, true),  // 两个开关都关且按住 shift：照常受理
-            (false, true, false, false), // 仅限 shift 模式而没按 shift：拒绝
-            (false, true, true, true),   // 仅限 shift 模式且按住 shift：受理
+            (false, false, true, true),  // 两个开关都关且按住 SHIFT：照常受理
+            (false, true, false, false), // 仅限 SHIFT 拖动而没按 SHIFT：拒绝
+            (false, true, true, true),   // 仅限 SHIFT 拖动且按住 SHIFT：受理
             (true, false, false, false), // 锁定：拒绝
-            (true, true, true, false),   // 锁定优先于仅限 shift 模式：拒绝
+            (true, true, true, false),   // 锁定优先于仅限 SHIFT 拖动：拒绝
         ];
         for (lock, shift_only, shift_held, expect) in cases {
             let allowed = !lock && (!shift_only || shift_held);

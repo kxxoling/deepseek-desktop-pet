@@ -1,4 +1,4 @@
-//! 宠物窗口：渲染与交互（拖动/惯性、双击多开、单击、右键菜单、点击穿透、行走）
+//! 宠物窗口：渲染与交互（拖拽/惯性、双击多开、单击、右键菜单、点击穿透、行走）
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,7 +15,7 @@ use crate::library::{ClipId, FRAME_BYTES, FRAME_H, FRAME_W, Library};
 use crate::platform;
 use crate::render::{Gpu, PetSurface};
 
-/// 窗口逻辑尺寸（= 帧尺寸；整数倍缩放像素精确）
+/// 窗口尺寸（逻辑像素，等于帧尺寸；整数倍缩放像素精确）
 pub const WIN_W: f64 = 320.0;
 pub const WIN_H: f64 = 180.0;
 /// 点击穿透 alpha 阈值
@@ -28,7 +28,7 @@ pub enum WindowRequest {
 }
 
 struct DragState {
-    /// 按下时 光标全局位置 - 窗口位置（逻辑点）
+    /// 按下时 光标全局位置 - 窗口位置（逻辑像素）
     offset: (f64, f64),
 }
 
@@ -52,12 +52,12 @@ pub struct PetWindow {
     proxy: EventLoopProxy<UserEvent>,
 
     drag: Option<DragState>,
-    /// 拖动速度 EMA（逻辑 px/ms），松手后作惯性初速
+    /// 拖拽速度 EMA（逻辑像素/ms），松手后作惯性初速
     velocity: (f64, f64),
     last_drag_move: Option<(Instant, (f64, f64))>, // (时刻, 窗口逻辑位置)
     last_tick_at: Instant,
 
-    /// 光标窗口内位置（逻辑点，左上原点）；被穿透忽略期间由轮询维护
+    /// 光标窗口内位置（逻辑像素，左上原点）；被穿透忽略期间由轮询维护
     cursor_local: (f64, f64),
     /// 最近一次 `CursorMoved` 的物理坐标（右键菜单弹出示位置）
     cursor_phys: (f64, f64),
@@ -101,7 +101,7 @@ pub struct PetWindow {
     power_save_idle_secs: u64,
     /// 已渲染帧计数（省电时隔帧渲染的除法基准）
     render_step: u64,
-    /// 甩出力度的倍率（config `throw_strength`，读取时已钳制）
+    /// 甩出力度的倍率（config `throw_strength`，读取时已限制在范围内）
     throw_mult: f64,
 }
 
@@ -173,7 +173,7 @@ impl PetWindow {
             lib.first_frame(&idle).cloned().expect("idle 首帧缺失"),
             lib.get_or_load(&idle, crate::clip_loader(&proxy)),
         );
-        // config 的播放速率（缺省 1.0），越界钳制在 set_speed 内
+        // config 的播放速率（默认 1.0），超出范围的值由 set_speed 处理
         if let Some(speed) = crate::config::get_f64("playback_speed") {
             anim.set_speed(speed);
         }
@@ -189,7 +189,7 @@ impl PetWindow {
             anim.frame_idx = frame_offset % anim.frame_len().max(1);
         }
 
-        // config 的不透明度（缺省 1.0），钳制在 config 侧完成
+        // config 的不透明度（默认 1.0），用 clamp_opacity 限制在合法范围内
         let opacity = crate::config::get_f64("opacity").map_or(1.0, crate::config::clamp_opacity);
         platform::set_window_opacity(&window, opacity);
         let mut pet = Self {
@@ -426,7 +426,7 @@ impl PetWindow {
         Some((s.width, s.height))
     }
 
-    /// 相对位移（逻辑 px）；x 越界翻转行走方向，y 钳制在屏幕内
+    /// 相对位移（逻辑像素）；x 超出屏幕时翻转行走方向，y 保持在屏幕内
     fn move_window_by(&mut self, dx: f64, dy: f64, flip_on_x: bool) {
         let Some((mut x, mut y)) = self.window_pos_logical() else {
             return;
@@ -474,7 +474,7 @@ impl PetWindow {
         self.anim.set_clip(id, first, frames, mode, mirrored);
     }
 
-    /// 触发播放特殊片段（受理规则见动画状态机）
+    /// 触发播放一个 events 类片段（受理规则见动画状态机）
     pub fn trigger_clip(&mut self, spec: &str) -> bool {
         let accepted = self.anim.trigger_clip(spec);
         if accepted {
@@ -513,7 +513,7 @@ impl PetWindow {
         self.exec_plan(plan);
     }
 
-    /// 执行调度计划（决策在 anim.rs，剪辑切换副作用在本层）
+    /// 执行调度计划（决策在 anim.rs，片段切换副作用在本层）
     fn exec_plan(&mut self, plan: crate::anim::Plan) {
         use crate::anim::Plan;
         match plan {
@@ -645,8 +645,7 @@ impl PetWindow {
     pub fn tick(&mut self, now: Instant) {
         self.last_tick_at = now;
 
-        // trigger_clip 自己切换片段时没法顺带启动加载（加载通道在窗口层），
-        // 这里每帧检查排队中的片段并补上；重复调用是安全的
+        // trigger_clip 自己切换片段时没法顺带启动加载（加载通道在窗口层），这里每帧检查排队中的片段并补上；重复调用是安全的
         if let Some(id) = self.anim.queued_clip()
             && let Some(frames) = self.lib.get_or_load(&id, crate::clip_loader(&self.proxy))
         {
@@ -756,9 +755,8 @@ impl PetWindow {
         self.next_selftalk_at = now_selftalk_at();
     }
 
-    /// 说出一次自言自语的内容：先掷骰决定出图还是出文字（config `self_talk_image_chance`，
-    /// 配图目录没有图时永远出文字），再进对应的池子挑内容。概率判定和挑内容用两个独立的
-    /// 随机值，共用一个的话，命中的取值总落在概率区间内，挑出来的内容就总在列表前段
+    /// 说出一次自言自语的内容：先掷骰决定出图还是出文字（config `self_talk_image_chance`，配图目录没有图时永远出文字），再进对应的池子挑内容。
+    /// 概率判定和挑内容用两个独立的随机值，共用一个的话，命中的取值总落在概率区间内，挑出来的内容就总在列表前段
     fn utter_selftalk(&mut self) {
         let images = crate::selftalk::image_files_from_config();
         let chance = crate::config::get_f64("self_talk_image_chance").unwrap_or(0.2);
@@ -788,8 +786,7 @@ impl PetWindow {
         });
     }
 
-    /// 单击回应时有概率说一句话；config `self_talk_on_click` 开关（默认开）、
-    /// `self_talk_on_click_chance` 概率（默认 0.25）
+    /// 点击回应时有概率说一句话；config `self_talk_on_click` 开关（默认开）、`self_talk_on_click_chance` 概率（默认 0.25）
     fn maybe_talk_on_click(&mut self) {
         let enabled = crate::config::get_bool("self_talk_on_click").unwrap_or(true);
         let chance = crate::config::get_f64("self_talk_on_click_chance").unwrap_or(0.25);
@@ -969,7 +966,7 @@ impl PetWindow {
         if action == Action::Click && self.probe.take().is_some() {
             self.blit();
         }
-        // 锁定/仅 SHIFT 模式下没有拖拽也照常播点击动画
+        // 锁定位置或仅限 SHIFT 拖动时，没有拖拽也照常播点击动画
         if action == Action::Click {
             self.play_oneshot_in("click");
             Self::play_click_sound();
@@ -1025,8 +1022,7 @@ impl PetWindow {
         self.blit();
     }
 
-    /// 重新从 config 读取各项设置并立即生效（设置菜单改动后调用）：
-    /// 不透明度、播放速率、甩出力度、锁定与 SHIFT 拖动、省电阈值
+    /// 重新从 config 读取各项设置并立即生效（设置菜单改动后调用）：不透明度、播放速率、甩出力度、锁定与 SHIFT 拖动、省电阈值
     pub fn refresh_settings(&mut self) {
         let opacity = crate::config::get_f64("opacity").map_or(1.0, crate::config::clamp_opacity);
         platform::set_window_opacity(&self.window, opacity);
@@ -1046,8 +1042,7 @@ impl PetWindow {
         self.blit();
     }
 
-    /// 隐藏或显示。恢复显示时把动画进度归零、重新播放；
-    /// 不归零的话，隐藏很久之后恢复的一瞬间动画会先快进一阵才停下来
+    /// 隐藏或显示。恢复显示时把动画进度归零、重新播放；不归零的话，隐藏很久之后恢复的一瞬间动画会先快进一阵才停下来
     pub fn set_visible(&mut self, visible: bool) {
         self.window.set_visible(visible);
         if visible {

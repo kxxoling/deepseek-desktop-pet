@@ -150,8 +150,7 @@ fn non_utf8_falls_back_without_renaming() {
     std::fs::write(&path, [0xFF_u8, 0xFE]).unwrap();
     let c = load(&path);
     assert_eq!(c.version(), CURRENT_VERSION);
-    // 无法按 UTF-8 解码属于读取失败，不是内容损坏：原文件保持原名，
-    // 也不会产生 .broken 文件
+    // 无法按 UTF-8 解码属于读取失败，不是内容损坏：原文件保持原名，也不会产生 .broken 文件
     assert!(path.exists());
     assert!(!root.join("config.json.broken").exists());
     std::fs::remove_dir_all(&root).ok();
@@ -237,8 +236,7 @@ fn default_path_matches_platform_convention() {
     assert!(p.ends_with("ds-pet/config.json"));
 }
 
-/// 全局 API 综合用例。OnceLock 进程内只初始化一次，所以凡是触碰全局的
-/// 断言必须集中在同一个测试里，且先于断言设置 `DS_PET_CONFIG`。
+/// 全局 API 综合用例。OnceLock 进程内只初始化一次，所以凡是触碰全局的断言必须集中在同一个测试里，且先于断言设置 `DS_PET_CONFIG`。
 #[test]
 fn global_init_read_write_and_persistence() {
     ensure_logger();

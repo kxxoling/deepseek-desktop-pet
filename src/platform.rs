@@ -1,9 +1,7 @@
 //! 平台相关能力。
 //!
-//! macOS 点击穿透：`NSWindow.setIgnoresMouseEvents:`（winit 无此 API）；
-//! 窗口开启后收不到鼠标事件，恢复判定只能靠 `NSEvent.mouseLocation` 全局轮询。
-//! Windows：透明走 `WS_EX_LAYERED` + `UpdateLayeredWindow`（swapchain 路径无 per-pixel
-//! alpha），点击命中天然由位图 alpha 决定，无需轮询。Linux 未实现。
+//! macOS 点击穿透：`NSWindow.setIgnoresMouseEvents:`（winit 无此 API）；窗口开启后收不到鼠标事件，恢复判定只能靠 `NSEvent.mouseLocation` 全局轮询。
+//! Windows：透明走 `WS_EX_LAYERED` + `UpdateLayeredWindow`（swapchain 路径没有逐像素 alpha），点击命中天然由位图 alpha 决定，无需轮询。Linux 未实现。
 
 // objc2 桥接层：裸指针来自 winit 窗口句柄，存活期由 winit 保证
 #![allow(unsafe_code)]
@@ -21,7 +19,7 @@ fn ns_view_ptr(window: &Window) -> Option<*mut std::ffi::c_void> {
     }
 }
 
-/// 弹出菜单的常驻宿主窗口（1×1 透明 borderless，仅主线程使用）。
+/// 弹出菜单的常驻承载窗口（1×1 的透明无边框窗口，仅主线程使用）。
 /// 以裸指针常驻：`Retained` 非 Sync，且窗口生命周期与进程相同，无需释放
 #[cfg(target_os = "macos")]
 fn popup_host(mtm: objc2_foundation::MainThreadMarker) -> &'static objc2_app_kit::NSWindow {
@@ -73,13 +71,13 @@ pub fn set_ignore_cursor_events(window: &Window, ignore: bool) -> bool {
     }
 }
 
-/// 全局鼠标位置换算到窗口本地坐标（逻辑点，左上原点）。
+/// 全局鼠标位置换算到窗口本地坐标（逻辑像素，左上原点）。
 /// 仅 macOS 需要（穿透切换后窗口收不到事件）；Windows ULW 命中由系统处理
 pub fn global_mouse_local(window: &Window) -> Option<(f64, f64)> {
     #[cfg(target_os = "macos")]
     {
         with_ns_window(window, |w| {
-            let frame = w.frame(); // 屏幕坐标（左下原点，逻辑点）
+            let frame = w.frame(); // 屏幕坐标（左下原点，逻辑像素）
             let mouse = objc2_app_kit::NSEvent::mouseLocation();
             let local_x = mouse.x - frame.origin.x;
             let local_y_top = frame.size.height - (mouse.y - frame.origin.y);
@@ -97,8 +95,7 @@ pub fn global_mouse_local(window: &Window) -> Option<(f64, f64)> {
 
 #[cfg(target_os = "windows")]
 pub mod windows_layered {
-    //! `WS_EX_LAYERED` + `UpdateLayeredWindow`：把预乘 BGRA 位图交给系统合成器，
-    //! 实现 swapchain 做不到的 per-pixel 透明；点击命中天然按位图 alpha。
+    //! `WS_EX_LAYERED` + `UpdateLayeredWindow`：把预乘 BGRA 位图交给系统合成器，实现 swapchain 做不到的逐像素透明；点击命中天然按位图 alpha。
 
     use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
     use windows::Win32::Graphics::Gdi::{
@@ -213,7 +210,7 @@ pub mod windows_layered {
         }
 
         /// 提交给系统合成器（窗口内容整体替换；命中测试按位图 alpha）。
-        /// `alpha` 为整体不透明度（0–255），乘进 `SourceConstantAlpha`
+        /// `alpha` 为整体不透明度（0–255），作为 `SourceConstantAlpha` 传入
         pub fn present(&self, hwnd: HWND, alpha: u8) -> bool {
             unsafe {
                 let size = SIZE {
@@ -245,7 +242,7 @@ pub mod windows_layered {
 }
 
 /// 设置窗口整体不透明度（0.0–1.0）。
-/// macOS 走 `NSWindow.alphaValue`，设置一次持续生效；Windows 在分层窗口提交时由 `SourceConstantAlpha` 承担（见 `LayeredBitmap::present`），这里无需做事；Linux 未实现。
+/// macOS 走 `NSWindow.alphaValue`，设置一次持续生效；Windows 在分层窗口提交时由 `SourceConstantAlpha` 承担（见 `LayeredBitmap::present`），这里什么都不用做；Linux 未实现。
 pub fn set_window_opacity(window: &Window, opacity: f64) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -258,8 +255,7 @@ pub fn set_window_opacity(window: &Window, opacity: f64) -> bool {
     }
 }
 
-/// 检测当前是否有应用在全屏模式（macOS 判定依据：菜单栏隐藏时
-/// `visibleFrame` 的高度约等于 `frame` 的高度；非全屏时菜单栏和 Dock 占几十像素）
+/// 检测当前是否有应用在全屏模式（macOS 判定依据：菜单栏隐藏时 `visibleFrame` 的高度约等于 `frame` 的高度；非全屏时菜单栏和程序坞占几十像素）
 pub fn any_app_fullscreen() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -272,7 +268,7 @@ pub fn any_app_fullscreen() -> bool {
         };
         let frame = screen.frame();
         let visible = screen.visibleFrame();
-        // 全屏时菜单栏和 Dock 都藏了，可见区域基本等于整块屏幕
+        // 全屏时菜单栏和程序坞都隐藏了，可见区域基本等于整块屏幕
         (frame.size.height - visible.size.height) < 4.0
     }
     #[cfg(target_os = "windows")]
@@ -306,8 +302,7 @@ pub fn any_app_fullscreen() -> bool {
                 && rect.top <= info.rcMonitor.top
                 && rect.right >= info.rcMonitor.right
                 && rect.bottom >= info.rcMonitor.bottom;
-            // 且没有标题栏（有标题栏的是最大化，不算全屏——自动隐藏任务栏下的
-            // 最大化窗口仍带标题栏，上游踩过的坑）
+            // 且没有标题栏（有标题栏的是最大化，不算全屏——自动隐藏任务栏下的最大化窗口仍带标题栏，上游踩过的坑）
             let style = GetWindowLongW(hwnd, GWL_STYLE);
             let has_caption = (style & WS_CAPTION.0 as i32) != 0;
             covers && !has_caption
@@ -320,15 +315,13 @@ pub fn any_app_fullscreen() -> bool {
     }
 }
 
-/// 在窗口内指定位置（物理像素，左上原点）弹出上下文菜单
+/// 在窗口内指定位置（物理像素，左上原点）弹出右键菜单
 pub fn show_context_menu(menu: &muda::Menu, window: &Window, x: i32, y: i32) -> bool {
     #[cfg(target_os = "macos")]
     {
         use objc2_foundation::MainThreadMarker;
 
-        // 直接在 winit 宠物窗口的 view 上 popUp 会丢带子菜单的行（macOS 26 实测），
-        // 换一个原生小窗口承载弹出。窗口常驻复用：反复创建并关闭承载窗口会偶发
-        // AppKit 在渲染提交时过度释放窗口动画对象导致崩溃，弹出后只隐藏不关闭
+        // 直接在 winit 宠物窗口的 view 上弹出会丢失带子菜单的行（macOS 26 实测），换一个原生小窗口承载弹出。窗口常驻复用：反复创建并关闭承载窗口会偶发 AppKit 在渲染提交时过度释放窗口动画对象导致崩溃，弹出后只隐藏不关闭
         let Some(mtm) = MainThreadMarker::new() else {
             return false;
         };
@@ -377,7 +370,7 @@ pub fn show_context_menu(menu: &muda::Menu, window: &Window, x: i32, y: i32) -> 
     }
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
-        // X11/Wayland 上下文菜单暂不启用（见 README 平台说明）
+        // X11/Wayland 右键菜单暂不启用（见 README 平台说明）
         let _ = (menu, window, x, y);
         false
     }
