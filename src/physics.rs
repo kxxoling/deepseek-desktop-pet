@@ -129,6 +129,9 @@ pub const MAX_STEP_DIST: f64 = 54.0;
 pub const THROW_STRENGTH_MIN: f64 = 0.25;
 pub const THROW_STRENGTH_MAX: f64 = 3.0;
 
+/// 甩出力度的三档
+pub const THROW_LEVELS: [(&str, f64); 3] = [("轻", 0.5), ("中", 1.0), ("重", 2.0)];
+
 /// 弹弓发射的最大速度（px/s）
 pub const SLINGSHOT_MAX_SPEED: f64 = 2600.0;
 /// 弹弓拉距到速度的换算（px 拉距 × 系数 = px/s）
@@ -524,6 +527,13 @@ mod tests {
 mod throw_tests {
     use super::tests::{BOUNDS, approx};
     use super::*;
+
+    #[test]
+    fn throw_levels_within_clamp_range() {
+        for (_, v) in THROW_LEVELS {
+            assert!((THROW_STRENGTH_MIN..=THROW_STRENGTH_MAX).contains(&v));
+        }
+    }
 
     #[test]
     fn clamp_throw_strength_bounds() {
