@@ -150,7 +150,7 @@ pub fn sched_snapshot(lib: &Library) -> SchedSnapshot {
     SchedSnapshot {
         turn_available: !lib.clips_in_category("turn").is_empty(),
         walk_available: lib.clips_in_category("move").iter().any(|id| {
-            let name = lib.meta(id).map(|m| m.name.to_string()).unwrap_or_default();
+            let name = lib.meta(id).map_or_default(|m| m.name.to_string());
             lib.move_strides.contains_key(&name)
         }),
     }
