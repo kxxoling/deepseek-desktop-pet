@@ -149,6 +149,11 @@ jobs:
       # window and GPU and are excluded from the statistics
       - name: Coverage gate (>= 95% lines, logic layer)
         run: |
+          # One build directory per toolchain version: cargo-llvm-cov treats every
+          # executable named after the package that it finds in this directory as a product
+          # of the current build, and one left behind by another toolchain is never cleaned
+          # up, so it would be counted as uncovered.
+          export CARGO_LLVM_COV_TARGET_DIR="target/llvm-cov-target/$(rustc --version | awk '{print $2}')"
           cargo llvm-cov --summary-only \
             --ignore-filename-regex '(window|platform|render|main)\.rs' \
             --fail-under-lines 95
