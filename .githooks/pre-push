@@ -36,6 +36,10 @@ fi
 
 if command -v cargo-llvm-cov >/dev/null 2>&1; then
   echo "[pre-push] 覆盖率门槛（逻辑层 >= 95%）"
+  # cargo-llvm-cov 生成报告时，会把构建目录里所有以包名命名的可执行文件都当作这次构建的产物，交给 llvm-cov 统计。
+  # 换过工具链之后，旧工具链留下的可执行文件不会被清掉，因为 cargo 只认得自己的目录布局。
+  # 新旧两份一起统计会把覆盖率拉低，所以构建目录按工具链版本分开。
+  export CARGO_LLVM_COV_TARGET_DIR="target/llvm-cov-target/$(rustc --version | awk '{print $2}')"
   cargo llvm-cov --quiet --summary-only \
     --ignore-filename-regex '(window|platform|render|main)\.rs' \
     --fail-under-lines 95 >/dev/null

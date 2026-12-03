@@ -113,6 +113,23 @@ mod tests {
     }
 
     #[test]
+    fn break_before_covers_extended_ranges() {
+        // CJK 扩展 A（U+3400）和兼容表意文字（U+F900）里的字也可以在前面断行
+        assert!(is_break_before('\u{3400}'));
+        assert!(is_break_before('\u{F900}'));
+    }
+
+    #[test]
+    fn wrap_skips_space_at_line_start() {
+        // 断点正好落在空格上时，空格被跳过，下一行直接从后面的字开始
+        // 每个字符宽 16、最大宽 64，一行放 4 个字符："aaaa bb" 断成 "aaaa" 和 "bb"
+        let lines = wrap_text("aaaa bb", 64.0, &uniform);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(&"aaaa bb"[lines[0].start..lines[0].end], "aaaa");
+        assert_eq!(&"aaaa bb"[lines[1].start..lines[1].end], "bb");
+    }
+
+    #[test]
     fn wraps_cjk_per_character() {
         // 6 个汉字，每字宽 16，最大宽 64（4 字/行）→ 2 行
         let lines = wrap_text("你好世界再见", 64.0, &uniform);
