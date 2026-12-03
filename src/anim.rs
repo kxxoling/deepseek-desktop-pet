@@ -553,6 +553,26 @@ mod state_tests {
     }
 
     #[test]
+    fn resync_clock_clears_next_frame_at() {
+        let mut a = Anim::new(
+            &ClipId(Arc::from("idle/x")),
+            first_frame(),
+            Some(frames_n(3)),
+        );
+        // set_clip 会定下下一帧的时间；resync_clock 把它清掉，下一次 tick 再从当前时刻重新计时
+        a.set_clip(
+            &ClipId(Arc::from("idle/x")),
+            first_frame(),
+            Some(frames_n(3)),
+            Mode::Idle,
+            false,
+        );
+        assert!(a.next_frame_at().is_some());
+        a.resync_clock();
+        assert!(a.next_frame_at().is_none());
+    }
+
+    #[test]
     fn tick_init_and_wait_no_advance() {
         let mut a = Anim::new(
             &ClipId(Arc::from("idle/x")),
