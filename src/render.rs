@@ -1,8 +1,9 @@
-//! 薄渲染层：全局共享一套 wgpu 设备，每窗一个 surface + 一张 320×180 纹理。
+//! 薄渲染层：全局共享一套 wgpu 设备，每窗一个 surface + 一张纹理，纹理按内容的像素尺寸创建。
 //!
 //! 渲染路径：帧 RGBA（直通 alpha）→ `queue.write_texture` → 全屏三角形
 //! nearest 采样放大 → surface。clear (0,0,0,0)、无混合覆盖写（alpha 通道
 //! 一并写入），配合 `pick_alpha_mode` 选出的透明合成模式实现透明窗口逐像素合成。
+//! 内容的尺寸由调用方给出（宠物窗口是 320×180 的帧，气泡窗口是每一页的像素），窗口的尺寸只决定内容画到屏幕上有多大。
 
 use std::sync::Arc;
 
@@ -228,9 +229,9 @@ impl Gpu {
         })
     }
 
-    /// macOS/Linux：surface 呈现
+    /// macOS/Linux：surface 呈现。`frame` 是上传内容的像素尺寸，纹理按它创建；呈现目标的大小取窗口的物理尺寸
     #[cfg(not(target_os = "windows"))]
-    pub fn create_surface(&self, window: Arc<Window>) -> Option<PetSurface> {
+    pub fn create_surface(&self, window: Arc<Window>, frame: (u32, u32)) -> Option<PetSurface> {
         let size = window.inner_size();
         let (w, h) = (size.width.max(1), size.height.max(1));
         let surface = self
@@ -245,26 +246,28 @@ impl Gpu {
             .copied()
             .find(wgpu::TextureFormat::has_srgb_suffix)
             .unwrap_or(caps.formats[0]);
-        Some(self.build_surface(format, w, h, surface))
+        Some(self.build_surface(format, frame, (w, h), surface))
     }
 
     /// Windows：swapchain 无 per-pixel alpha（dx12 后端对普通窗口只支持 Opaque），
     /// 离屏渲染 + 回读 + 分层窗口合成，无失败点
     #[cfg(target_os = "windows")]
-    pub fn create_surface(&self, window: &Arc<Window>) -> PetSurface {
+    pub fn create_surface(&self, window: &Arc<Window>, frame: (u32, u32)) -> PetSurface {
         let size = window.inner_size();
         let (w, h) = (size.width.max(1), size.height.max(1));
-        self.build_surface(wgpu::TextureFormat::Bgra8UnormSrgb, w, h)
+        self.build_surface(wgpu::TextureFormat::Bgra8UnormSrgb, frame, (w, h))
     }
 
+    /// `frame` 是内容纹理的尺寸，`target` 是呈现目标的尺寸，全屏三角形把内容纹理铺满整个呈现目标
     #[cfg(not(target_os = "windows"))]
     fn build_surface(
         &self,
         format: wgpu::TextureFormat,
-        width: u32,
-        height: u32,
+        frame: (u32, u32),
+        target: (u32, u32),
         surface: wgpu::Surface<'static>,
     ) -> PetSurface {
+        let (frame_w, frame_h) = (frame.0.max(1), frame.1.max(1));
         let pl = self
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -303,8 +306,8 @@ impl Gpu {
         let frame_tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("frame"),
             size: wgpu::Extent3d {
-                width,
-                height,
+                width: frame_w,
+                height: frame_h,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -338,8 +341,8 @@ impl Gpu {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format,
                 color_space: wgpu::SurfaceColorSpace::Auto,
-                width,
-                height,
+                width: target.0,
+                height: target.1,
                 present_mode: wgpu::PresentMode::Fifo,
                 alpha_mode: pick_alpha_mode(&surface.get_capabilities(&self.adapter).alpha_modes),
                 view_formats: vec![],
@@ -350,12 +353,12 @@ impl Gpu {
         };
         #[cfg(target_os = "windows")]
         {
-            let _ = (format, width, height, surface);
+            let _ = (format, target, surface);
         }
 
         PetSurface {
-            tex_w: width,
-            tex_h: height,
+            tex_w: frame_w,
+            tex_h: frame_h,
             surface,
             config,
             pipeline,
@@ -365,8 +368,15 @@ impl Gpu {
     }
 
     /// Windows：无 surface，离屏渲染 + 分层窗口
+    /// `frame` 是内容纹理的尺寸，`target` 是离屏目标的尺寸，全屏三角形把内容纹理铺满整个离屏目标
     #[cfg(target_os = "windows")]
-    fn build_surface(&self, format: wgpu::TextureFormat, width: u32, height: u32) -> PetSurface {
+    fn build_surface(
+        &self,
+        format: wgpu::TextureFormat,
+        frame: (u32, u32),
+        target: (u32, u32),
+    ) -> PetSurface {
+        let (frame_w, frame_h) = (frame.0.max(1), frame.1.max(1));
         let pl = self
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -404,8 +414,8 @@ impl Gpu {
         let frame_tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("frame"),
             size: wgpu::Extent3d {
-                width,
-                height,
+                width: frame_w,
+                height: frame_h,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -432,21 +442,13 @@ impl Gpu {
             ],
         });
         PetSurface {
-            tex_w: width,
-            tex_h: height,
+            tex_w: frame_w,
+            tex_h: frame_h,
             pipeline,
             bind_group,
             frame_tex,
-            offscreen: OffscreenTarget::new(&self.device, width, height),
+            offscreen: OffscreenTarget::new(&self.device, target.0, target.1),
         }
-    }
-}
-
-fn frame_extent() -> wgpu::Extent3d {
-    wgpu::Extent3d {
-        width: FRAME_W,
-        height: FRAME_H,
-        depth_or_array_layers: 1,
     }
 }
 
@@ -460,10 +462,8 @@ pub enum SurfaceLost {
 
 /// 每窗渲染面
 pub struct PetSurface {
-    /// 纹理宽高（上传时用，宠物窗 320×180、气泡窗自定义）
-    #[allow(dead_code)]
+    /// 内容纹理的宽高，上传时按它排布像素
     tex_w: u32,
-    #[allow(dead_code)]
     tex_h: u32,
     #[cfg(not(target_os = "windows"))]
     surface: wgpu::Surface<'static>,
@@ -477,17 +477,21 @@ pub struct PetSurface {
 }
 
 impl PetSurface {
-    /// 上传一帧（RGBA，长度须为 `FRAME_BYTES`）
+    /// 上传一帧 RGBA，它的宽高必须与创建渲染面时给出的内容尺寸一致
     pub fn upload(&self, gpu: &Gpu, frame: &[u8]) {
         gpu.queue.write_texture(
             self.frame_tex.as_image_copy(),
             frame,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(FRAME_W * 4),
-                rows_per_image: Some(FRAME_H),
+                bytes_per_row: Some(self.tex_w * 4),
+                rows_per_image: Some(self.tex_h),
             },
-            frame_extent(),
+            wgpu::Extent3d {
+                width: self.tex_w,
+                height: self.tex_h,
+                depth_or_array_layers: 1,
+            },
         );
     }
 

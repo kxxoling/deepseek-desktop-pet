@@ -10,7 +10,7 @@ use winit::window::{Window, WindowId, WindowLevel};
 
 use crate::bubble::{
     BUBBLE_DURATION_SECS, BUBBLE_MAX_WIDTH, BUBBLE_PADDING, bubble_position, bubble_size,
-    fit_image_size, paginate, render_bubble_image_pixels, render_bubble_pixels,
+    fit_image_size, pad_to_height, paginate, render_bubble_image_pixels, render_bubble_pixels,
 };
 use crate::render::{Gpu, PetSurface};
 
@@ -130,11 +130,11 @@ impl BubbleWindow {
         let window = Arc::new(event_loop.create_window(attrs).unwrap());
         #[cfg(not(target_os = "windows"))]
         let surface = gpu
-            .create_surface(window.clone())
+            .create_surface(window.clone(), (w as u32, h as u32))
             .expect("气泡 surface 创建失败");
         #[cfg(target_os = "windows")]
         let (surface, hwnd, bitmap) = {
-            let surface = gpu.create_surface(&window);
+            let surface = gpu.create_surface(&window, (w as u32, h as u32));
             let hwnd = crate::platform::windows_layered::hwnd(&window);
             if let Some(h) = hwnd {
                 crate::platform::windows_layered::make_layered(h);
@@ -166,10 +166,11 @@ impl BubbleWindow {
         bubble
     }
 
-    /// 把当前页上传到 GPU
+    /// 把当前页上传到 GPU。纹理是按最大的一页创建的，所以行数少的页要先在下方补到同样的高度
     fn render_page(&self) {
-        let (pixels, _, _) = &self.pages[self.page_idx];
-        self.surface.upload(&self.gpu, pixels);
+        let (pixels, width, _) = &self.pages[self.page_idx];
+        let pixels = pad_to_height(pixels, *width, self.size.1 as u32);
+        self.surface.upload(&self.gpu, &pixels);
         self.window.request_redraw();
     }
 

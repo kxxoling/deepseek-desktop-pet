@@ -162,10 +162,10 @@ impl PetWindow {
         };
         #[cfg(not(target_os = "windows"))]
         let surface = gpu
-            .create_surface(window.clone())
+            .create_surface(window.clone(), (FRAME_W, FRAME_H))
             .ok_or("surface 创建失败")?;
         #[cfg(target_os = "windows")]
-        let surface = gpu.create_surface(&window);
+        let surface = gpu.create_surface(&window, (FRAME_W, FRAME_H));
 
         let idle = lib.find_idle().ok_or("缺少 idle 片段")?;
         let mut anim = Anim::new(
@@ -319,13 +319,16 @@ impl PetWindow {
                 self.window.id()
             );
             #[cfg(not(target_os = "windows"))]
-            if let Some(s) = self.gpu.create_surface(self.window.clone()) {
+            if let Some(s) = self
+                .gpu
+                .create_surface(self.window.clone(), (FRAME_W, FRAME_H))
+            {
                 self.surface = s;
                 self.blit();
             }
             #[cfg(target_os = "windows")]
             {
-                self.surface = self.gpu.create_surface(&self.window);
+                self.surface = self.gpu.create_surface(&self.window, (FRAME_W, FRAME_H));
                 self.blit();
             }
         }
