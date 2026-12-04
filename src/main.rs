@@ -211,12 +211,22 @@ fn base_context_defs(autostart_on: bool, settings: &SettingsSnapshot) -> Vec<Men
 }
 
 /// 设置菜单需要的配置快照（构造保持纯函数，便于单测）
+#[allow(clippy::struct_excessive_bools)] // 菜单快照：每个开关一项，字段多而直白
 struct SettingsSnapshot {
     opacity: f64,
     speed: f64,
     lock: bool,
     shift_only: bool,
     power_on: bool,
+    sound_on: bool,
+    volume: i64,
+    tts_on: bool,
+    idle_level: usize,
+    click_talk_on: bool,
+    click_chance_level: usize,
+    image_chance_level: usize,
+    image_scale_level: usize,
+    throw_level: usize,
 }
 
 impl SettingsSnapshot {
@@ -228,6 +238,30 @@ impl SettingsSnapshot {
             lock: config::get_bool("lock_position").unwrap_or(false),
             shift_only: config::get_bool("shift_drag_only").unwrap_or(false),
             power_on: config::get_i64("power_saving_idle_secs").unwrap_or(0) > 0,
+            sound_on: config::get_bool("click_sound_enabled").unwrap_or(true),
+            volume: config::get_i64("click_sound_volume").unwrap_or(70),
+            tts_on: config::get_bool("tts_enabled").unwrap_or(false),
+            idle_level: config::nearest_level(
+                &selftalk::IDLE_TALK_LEVELS.map(|(_, _, max)| max),
+                config::get_f64("self_talk_max_secs").unwrap_or(selftalk::SELF_TALK_MAX_SECS),
+            ),
+            click_talk_on: config::get_bool("self_talk_on_click").unwrap_or(true),
+            click_chance_level: config::nearest_level(
+                &selftalk::CLICK_TALK_CHANCES.map(|(_, v)| v),
+                config::get_f64("self_talk_on_click_chance").unwrap_or(0.25),
+            ),
+            image_chance_level: config::nearest_level(
+                &selftalk::IMAGE_CHANCES.map(|(_, v)| v),
+                config::get_f64("self_talk_image_chance").unwrap_or(0.2),
+            ),
+            image_scale_level: config::nearest_level(
+                &bubble::IMAGE_SCALE_LEVELS.map(|(_, v)| v),
+                config::get_f64("bubble_image_scale").unwrap_or(1.0),
+            ),
+            throw_level: config::nearest_level(
+                &physics::THROW_LEVELS.map(|(_, v)| v),
+                config::get_f64("throw_strength").unwrap_or(1.0),
+            ),
         }
     }
 }
@@ -238,9 +272,12 @@ const OPACITY_LEVELS: [u32; 6] = [100, 90, 80, 70, 60, 50];
 const SPEED_LEVELS: [u32; 5] = [100, 125, 150, 175, 200];
 /// 省电开启时的闲置秒数（关闭为 0）
 const POWER_ON_SECS: i64 = 30;
+/// 音量档位（步进 10%）
+const VOLUME_LEVELS: [i64; 10] = [100, 90, 80, 70, 60, 50, 40, 30, 20, 10];
 
 /// 「设置」子菜单：不透明度与播放速率按档位选取（当前档带「✓」前缀），
 /// 三个开关用勾选项；改动即时生效，无需重启
+#[allow(clippy::too_many_lines)] // 菜单内容的罗列，拆成小函数反而难读
 fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
     MenuItemDef::Submenu {
         label: "设置".to_string(),
@@ -284,6 +321,121 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
                 "省电模式",
                 snap.power_on,
             ),
+            MenuItemDef::Submenu {
+                label: "声音".to_string(),
+                children: vec![
+                    check(
+                        &format!("{MENU_SET_PREFIX}sound"),
+                        "点击音效",
+                        snap.sound_on,
+                    ),
+                    MenuItemDef::Submenu {
+                        label: "音量".to_string(),
+                        children: VOLUME_LEVELS
+                            .iter()
+                            .map(|lv| {
+                                let label = if *lv == snap.volume {
+                                    format!("✓ {lv}%")
+                                } else {
+                                    format!("{lv}%")
+                                };
+                                item(&format!("{MENU_SET_PREFIX}vol.{lv}"), &label)
+                            })
+                            .collect(),
+                    },
+                    check(&format!("{MENU_SET_PREFIX}tts"), "朗读台词", snap.tts_on),
+                ],
+            },
+            MenuItemDef::Submenu {
+                label: "说话".to_string(),
+                children: vec![
+                    MenuItemDef::Submenu {
+                        label: "待机频率".to_string(),
+                        children: selftalk::IDLE_TALK_LEVELS
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (name, _, _))| {
+                                let label = if i == snap.idle_level {
+                                    format!("✓ {name}")
+                                } else {
+                                    name.to_string()
+                                };
+                                item(&format!("{MENU_SET_PREFIX}idle.{i}"), &label)
+                            })
+                            .collect(),
+                    },
+                    check(
+                        &format!("{MENU_SET_PREFIX}clicktalk"),
+                        "点击回应",
+                        snap.click_talk_on,
+                    ),
+                    MenuItemDef::Submenu {
+                        label: "回应频率".to_string(),
+                        children: selftalk::CLICK_TALK_CHANCES
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (name, _))| {
+                                let label = if i == snap.click_chance_level {
+                                    format!("✓ {name}")
+                                } else {
+                                    name.to_string()
+                                };
+                                item(&format!("{MENU_SET_PREFIX}chance.{i}"), &label)
+                            })
+                            .collect(),
+                    },
+                    MenuItemDef::Submenu {
+                        label: "配图".to_string(),
+                        children: selftalk::IMAGE_CHANCES
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (name, _))| {
+                                let label = if i == snap.image_chance_level {
+                                    format!("✓ {name}")
+                                } else {
+                                    name.to_string()
+                                };
+                                item(&format!("{MENU_SET_PREFIX}image.{i}"), &label)
+                            })
+                            .collect(),
+                    },
+                ],
+            },
+            MenuItemDef::Submenu {
+                label: "玩法".to_string(),
+                children: vec![
+                    MenuItemDef::Submenu {
+                        label: "配图大小".to_string(),
+                        children: bubble::IMAGE_SCALE_LEVELS
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (name, _))| {
+                                let label = if i == snap.image_scale_level {
+                                    format!("✓ {name}")
+                                } else {
+                                    name.to_string()
+                                };
+                                item(&format!("{MENU_SET_PREFIX}imgscale.{i}"), &label)
+                            })
+                            .collect(),
+                    },
+                    MenuItemDef::Submenu {
+                        label: "甩出力度".to_string(),
+                        children: physics::THROW_LEVELS
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (name, _))| {
+                                let label = if i == snap.throw_level {
+                                    format!("✓ {name}")
+                                } else {
+                                    name.to_string()
+                                };
+                                item(&format!("{MENU_SET_PREFIX}throw.{i}"), &label)
+                            })
+                            .collect(),
+                    },
+                ],
+            },
         ],
     }
 }
@@ -732,6 +884,7 @@ impl App {
     }
 
     /// 应用设置菜单的一项改动：写入 config，对所有窗口立即生效，并重建两处菜单刷新显示
+    #[allow(clippy::too_many_lines)] // 一个设置项一个分支的平铺写法
     fn apply_setting(&mut self, rest: &str) {
         let Some((name, value)) = rest.split_once('.') else {
             log::debug!("无法解析的设置项：{rest}");
@@ -764,6 +917,71 @@ impl App {
             "power" => {
                 let on = config::get_i64("power_saving_idle_secs").unwrap_or(0) == 0;
                 config::set("power_saving_idle_secs", if on { POWER_ON_SECS } else { 0 });
+            }
+            "sound" => {
+                let on = !config::get_bool("click_sound_enabled").unwrap_or(true);
+                config::set("click_sound_enabled", on);
+            }
+            "tts" => {
+                let on = !config::get_bool("tts_enabled").unwrap_or(false);
+                config::set("tts_enabled", on);
+            }
+            "vol" => {
+                let Some(v) = percent else { return };
+                let pct = (v * 100.0).round() as i64;
+                if (1..=100).contains(&pct) {
+                    config::set("click_sound_volume", pct);
+                }
+            }
+            "idle" => {
+                let Some(idx) = value.parse::<usize>().ok() else {
+                    return;
+                };
+                let Some(&(_, min, max)) = selftalk::IDLE_TALK_LEVELS.get(idx) else {
+                    return;
+                };
+                config::set("self_talk_min_secs", min);
+                config::set("self_talk_max_secs", max);
+            }
+            "clicktalk" => {
+                let on = !config::get_bool("self_talk_on_click").unwrap_or(true);
+                config::set("self_talk_on_click", on);
+            }
+            "chance" => {
+                let Some(idx) = value.parse::<usize>().ok() else {
+                    return;
+                };
+                let Some(&(_, v)) = selftalk::CLICK_TALK_CHANCES.get(idx) else {
+                    return;
+                };
+                config::set("self_talk_on_click_chance", v);
+            }
+            "image" => {
+                let Some(idx) = value.parse::<usize>().ok() else {
+                    return;
+                };
+                let Some(&(_, v)) = selftalk::IMAGE_CHANCES.get(idx) else {
+                    return;
+                };
+                config::set("self_talk_image_chance", v);
+            }
+            "imgscale" => {
+                let Some(idx) = value.parse::<usize>().ok() else {
+                    return;
+                };
+                let Some(&(_, v)) = bubble::IMAGE_SCALE_LEVELS.get(idx) else {
+                    return;
+                };
+                config::set("bubble_image_scale", v);
+            }
+            "throw" => {
+                let Some(idx) = value.parse::<usize>().ok() else {
+                    return;
+                };
+                let Some(&(_, v)) = physics::THROW_LEVELS.get(idx) else {
+                    return;
+                };
+                config::set("throw_strength", v);
             }
             _ => log::debug!("未知设置项：{name}"),
         }
@@ -1359,9 +1577,9 @@ mod tests {
         let mut tray = Vec::new();
         collect_ids(&tray_defs, &mut tray);
         // 顶层：右键七项、托盘五项（各含自启、回旋与设置）；统计是深收集，
-        // 「设置」子树再贡献 14 项（不透明度 6 档 + 速率 5 档 + 3 个开关）
-        assert_eq!(ctx.len(), 21);
-        assert_eq!(tray.len(), 18);
+        // 「设置」子树贡献 41 项（不透明度 6 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6）
+        assert_eq!(ctx.len(), 48);
+        assert_eq!(tray.len(), 45);
         assert!(ctx.contains(&MENU_CLOSE));
         assert!(!tray.contains(&MENU_CLOSE));
         for id in [MENU_NEW, MENU_LOGS, MENU_EXIT] {
@@ -1438,6 +1656,15 @@ mod tests {
             lock: false,
             shift_only: false,
             power_on: false,
+            sound_on: true,
+            volume: 100,
+            tts_on: false,
+            idle_level: 1,
+            click_talk_on: true,
+            click_chance_level: 1,
+            image_chance_level: 1,
+            image_scale_level: 1,
+            throw_level: 1,
         }
     }
 

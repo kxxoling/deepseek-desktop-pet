@@ -30,6 +30,19 @@ pub const SELF_TALK_MIN_SECS: f64 = 20.0;
 /// 自言自语最大间隔（秒），config `self_talk_max_secs` 可调
 pub const SELF_TALK_MAX_SECS: f64 = 60.0;
 
+/// 待机说话频率的三档，对应闲置区间的最小与最大秒数
+pub const IDLE_TALK_LEVELS: [(&str, f64, f64); 3] = [
+    ("偶尔", 60.0, 120.0),
+    ("正常", 20.0, 60.0),
+    ("话痨", 8.0, 20.0),
+];
+
+/// 点击回应概率的两档
+pub const CLICK_TALK_CHANCES: [(&str, f64); 2] = [("偶尔", 0.10), ("经常", 0.30)];
+
+/// 配图概率的三档（关就是 0）
+pub const IMAGE_CHANCES: [(&str, f64); 3] = [("关", 0.0), ("少", 0.10), ("多", 0.40)];
+
 /// 从台词列表里随机选一条，不会连续两次说同一句；列表只有一条时就没得选了
 pub fn pick_line(lines: &[String], last: Option<&str>, roll: f64) -> String {
     if lines.is_empty() {
@@ -121,6 +134,25 @@ pub fn lines_from_config() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn talk_levels_are_ordered_and_valid() {
+        // 待机频率三档从疏到密排列，每档区间合法（最小小于最大）
+        for window in IDLE_TALK_LEVELS.windows(2) {
+            assert!(window[0].1 > window[1].1, "档位应从疏到密排列");
+        }
+        for (_, min, max) in IDLE_TALK_LEVELS {
+            assert!(min < max, "区间最小值应小于最大值");
+        }
+        // 概率档都在 0–1 之间，配图第一档是关
+        for (_, v) in CLICK_TALK_CHANCES {
+            assert!((0.0..=1.0).contains(&v));
+        }
+        assert_eq!(IMAGE_CHANCES[0].1, 0.0);
+        for (_, v) in IMAGE_CHANCES {
+            assert!((0.0..=1.0).contains(&v));
+        }
+    }
 
     #[test]
     fn pick_line_returns_from_list() {
