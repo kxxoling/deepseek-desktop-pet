@@ -531,9 +531,9 @@ impl PetSurface {
         encoder
     }
 
-    /// 绘制并呈现；Outdated/Lost 返回 Err 由上层重配/重建
+    /// 绘制并呈现，返回这一帧是否确实画了出来。surface 暂时取不到帧（窗口还没显示出来，或者被遮挡）时跳过这一帧并返回 `Ok(false)`，需要的话稍后再请求重绘；Outdated/Lost 返回 Err，由上层重配或重建
     #[cfg(not(target_os = "windows"))]
-    pub fn render(&mut self, gpu: &Gpu) -> Result<(), SurfaceLost> {
+    pub fn render(&mut self, gpu: &Gpu) -> Result<bool, SurfaceLost> {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f)
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
@@ -544,7 +544,9 @@ impl PetSurface {
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Validation => {
                 return Err(SurfaceLost::Lost);
             }
-            _ => return Ok(()),
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(false);
+            }
         };
         let view = frame
             .texture
@@ -552,10 +554,10 @@ impl PetSurface {
         let encoder = self.encode_blit(gpu, &view);
         gpu.queue.submit(Some(encoder.finish()));
         gpu.queue.present(frame);
-        Ok(())
+        Ok(true)
     }
 
-    /// Windows：渲染到离屏纹理 → 回读 → 预乘 → `UpdateLayeredWindow`
+    /// Windows：渲染到离屏纹理 → 回读 → 预乘 → `UpdateLayeredWindow`。离屏路径不会出现取不到帧的情况，画完后一律返回 `Ok(true)`
     #[cfg(target_os = "windows")]
     pub fn render(
         &mut self,
@@ -563,7 +565,7 @@ impl PetSurface {
         hwnd: windows::Win32::Foundation::HWND,
         bmp: &mut crate::platform::windows_layered::LayeredBitmap,
         alpha: u8,
-    ) -> Result<(), SurfaceLost> {
+    ) -> Result<bool, SurfaceLost> {
         let target = &self.offscreen;
         let view = target
             .texture
@@ -614,7 +616,7 @@ impl PetSurface {
         if !ok || !bmp.present(hwnd, alpha) {
             log::error!("UpdateLayeredWindow 提交失败");
         }
-        Ok(())
+        Ok(true)
     }
 
     /// 窗口物理尺寸变化后重配

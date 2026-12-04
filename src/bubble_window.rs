@@ -206,17 +206,33 @@ impl BubbleWindow {
         Instant::now() >= self.expires_at
     }
 
-    /// 渲染到屏幕（RedrawRequested 时由 main 调用）
+    /// 渲染到屏幕（RedrawRequested 时由 main 调用）。窗口刚创建时 surface 还取不到帧，这一帧会被跳过；遇到这种情况就再请求一次重绘，直到画出来为止
     pub fn draw(&mut self) {
         #[cfg(not(target_os = "windows"))]
-        if let Err(e) = self.surface.render(&self.gpu) {
-            log::error!("气泡渲染失败：{e:?}");
-        }
+        let presented = match self.surface.render(&self.gpu) {
+            Ok(presented) => presented,
+            // 配置过期时 render 里已经重新配置过，下一帧重画即可
+            Err(crate::render::SurfaceLost::Outdated) => false,
+            Err(e) => {
+                log::error!("气泡渲染失败：{e:?}");
+                return;
+            }
+        };
         #[cfg(target_os = "windows")]
-        if let (Some(h), Some(b)) = (self.hwnd, self.bitmap.as_mut())
-            && let Err(e) = self.surface.render(&self.gpu, h, b, u8::MAX)
-        {
-            log::error!("气泡渲染失败：{e:?}");
+        let presented = {
+            let (Some(h), Some(b)) = (self.hwnd, self.bitmap.as_mut()) else {
+                return;
+            };
+            match self.surface.render(&self.gpu, h, b, u8::MAX) {
+                Ok(presented) => presented,
+                Err(e) => {
+                    log::error!("气泡渲染失败：{e:?}");
+                    return;
+                }
+            }
+        };
+        if !presented {
+            self.window.request_redraw();
         }
     }
 }
