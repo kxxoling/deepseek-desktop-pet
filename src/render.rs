@@ -2,7 +2,7 @@
 //!
 //! 渲染路径：帧 RGBA（直通 alpha）→ `queue.write_texture` → 全屏三角形
 //! nearest 采样放大 → surface。clear (0,0,0,0)、无混合覆盖写（alpha 通道
-//! 一并写入），配合 `PostMultiplied` 实现透明窗口逐像素合成。
+//! 一并写入），配合 `pick_alpha_mode` 选出的透明合成模式实现透明窗口逐像素合成。
 
 use std::sync::Arc;
 
@@ -130,7 +130,8 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
 }
 ";
 
-/// alpha 合成模式：`DS_ALPHA`（post/pre/auto）在能力支持时生效，否则回退 Post → Pre → Auto
+/// alpha 合成模式：`DS_ALPHA`（post/pre/auto）在能力支持时生效，否则回退 Post → Pre → Auto。
+/// wgpu 31 起 Metal 不再提供 `PostMultiplied`，走 Metal 时落在 `PreMultiplied`，合成行为与此前相同
 #[cfg(not(target_os = "windows"))]
 fn pick_alpha_mode(supported: &[wgpu::CompositeAlphaMode]) -> wgpu::CompositeAlphaMode {
     use wgpu::CompositeAlphaMode;
@@ -164,7 +165,7 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// surface 创建要求 instance 持有 display handle（wgpu 29），
+    /// surface 创建要求 instance 持有 display handle（wgpu 31），
     /// 取自 `event_loop.owned_display_handle()`
     pub fn new(display: winit::event_loop::OwnedDisplayHandle) -> Option<Self> {
         // 只启用主力后端（Metal/Vulkan/DX12）：GL 后端会把整套系统 GL
@@ -242,7 +243,7 @@ impl Gpu {
             .formats
             .iter()
             .copied()
-            .find(wgpu::TextureFormat::is_srgb)
+            .find(wgpu::TextureFormat::has_srgb_suffix)
             .unwrap_or(caps.formats[0]);
         Some(self.build_surface(format, w, h, surface))
     }
@@ -312,6 +313,7 @@ impl Gpu {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = frame_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -335,6 +337,7 @@ impl Gpu {
             let config = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format,
+                color_space: wgpu::SurfaceColorSpace::Auto,
                 width,
                 height,
                 present_mode: wgpu::PresentMode::Fifo,
@@ -411,6 +414,7 @@ impl Gpu {
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = frame_tex.create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -543,7 +547,7 @@ impl PetSurface {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let encoder = self.encode_blit(gpu, &view);
         gpu.queue.submit(Some(encoder.finish()));
-        frame.present();
+        gpu.queue.present(frame);
         Ok(())
     }
 
@@ -587,7 +591,7 @@ impl PetSurface {
         });
         gpu.device
             .poll(wgpu::PollType::Wait {
-                submission_index: Some(submitted),
+                submission_index: submitted,
                 timeout: None,
             })
             .ok();
@@ -596,7 +600,10 @@ impl PetSurface {
             _ => return Err(SurfaceLost::Lost),
         }
 
-        let data = slice.get_mapped_range();
+        let Ok(data) = slice.get_mapped_range() else {
+            target.buffer.unmap();
+            return Err(SurfaceLost::Lost);
+        };
         let ok = bmp.write_premultiplied(&data, target.width, target.height);
         drop(data);
         target.buffer.unmap();
@@ -652,6 +659,7 @@ impl OffscreenTarget {
             format: wgpu::TextureFormat::Bgra8UnormSrgb,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),

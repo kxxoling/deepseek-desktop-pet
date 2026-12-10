@@ -7,38 +7,32 @@ use std::sync::OnceLock;
 
 use rodio::Source;
 
-/// 全局输出流句柄；`None` 表示本机没有可用音频输出
-static HANDLE: OnceLock<Option<rodio::OutputStreamHandle>> = OnceLock::new();
+/// 全局混音器句柄；`None` 表示本机没有可用的音频输出
+static MIXER: OnceLock<Option<rodio::mixer::Mixer>> = OnceLock::new();
 
-/// 启动时初始化输出流；没有设备时返回 false（后续播放为空操作）
+/// 启动时打开默认输出设备；没有设备时返回 false（后续播放为空操作）
 pub fn init() -> bool {
-    let got = rodio::OutputStream::try_default()
-        .map(|(stream, handle)| {
-            // 流对象必须保活，句柄才有效；泄漏一个流对象是有意的
-            std::mem::forget(stream);
-            handle
+    let got = rodio::DeviceSinkBuilder::open_default_sink()
+        .map(|sink| {
+            let mixer = sink.mixer().clone();
+            // sink 持有底层输出流，丢弃后播放会停止；有意泄漏它
+            std::mem::forget(sink);
+            mixer
         })
         .map_err(|e| log::info!("无可用音频输出：{e}"))
         .ok();
     let ok = got.is_some();
-    HANDLE.set(got).is_ok() && ok
+    MIXER.set(got).is_ok() && ok
 }
 
 /// 播放一段内存中的音频字节（按容器格式解码，目前启用 wav），音量为 0.0–1.0 的线性增益。
-/// 有输出流时异步播放，函数立刻返回；解码失败记日志
+/// 有音频输出时异步播放，函数立刻返回；解码失败记日志
 pub fn play(data: &[u8], volume: f32) {
-    let Some(handle) = HANDLE.get().and_then(Option::as_ref) else {
+    let Some(mixer) = MIXER.get().and_then(Option::as_ref) else {
         return;
     };
     match rodio::Decoder::new(Cursor::new(data.to_vec())) {
-        Ok(source) => {
-            if let Err(e) = rodio::Sink::try_new(handle).map(|sink| {
-                sink.append(source.amplify(volume));
-                sink.detach();
-            }) {
-                log::warn!("音频播放失败：{e}");
-            }
-        }
+        Ok(source) => mixer.add(source.amplify(volume)),
         Err(e) => log::warn!("音频解码失败：{e}"),
     }
 }
@@ -51,7 +45,7 @@ pub fn volume_from_percent(p: f64) -> f32 {
 /// 是否有可用的音频输出（初始化成功过）
 #[allow(dead_code)]
 pub fn available() -> bool {
-    HANDLE.get().is_some_and(std::option::Option::is_some)
+    MIXER.get().is_some_and(std::option::Option::is_some)
 }
 
 #[cfg(test)]
