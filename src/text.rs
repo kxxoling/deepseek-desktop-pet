@@ -1,5 +1,5 @@
 //! 文本测量与换行（纯函数，不依赖窗口系统）。
-//! 规则：CJK 字符逐字断行；ASCII 按空格分词，词内不拆；超长词硬截。
+//! 规则：CJK 字符逐字断行；ASCII 按空格分词，词内不拆；超长的词强制截断。
 //! 光栅化用 `fontdue`（纯 Rust，跨平台行为一致）。
 
 /// 一行文本的字符范围（对原字符串的字节区间）
@@ -25,8 +25,7 @@ fn is_break_before(ch: char) -> bool {
     )
 }
 
-/// 测量单个字符的显示宽度（fontdue 的度量）
-/// 暂时用等宽近似：CJK 全宽、ASCII 半宽；接入字体后换成真实度量
+/// 测量单个字符的显示宽度，用等宽近似：CJK 全宽、ASCII 半宽
 #[allow(dead_code)]
 fn char_width(ch: char, font_size: f32) -> f32 {
     if is_break_before(ch) {
@@ -59,7 +58,7 @@ pub fn wrap_text(text: &str, max_width: f32, measure: &dyn Fn(char, f32) -> f32)
                 // ASCII：回退到最近的词首
                 ws
             } else {
-                // 没有可回退的词首（单个超长词）：硬截
+                // 没有可回退的词首（单个超长词）：强制截断
                 idx
             };
             lines.push(LineSpan {
@@ -96,7 +95,7 @@ pub fn wrap_text(text: &str, max_width: f32, measure: &dyn Fn(char, f32) -> f32)
     lines
 }
 
-/// 用默认度量（CJK 全宽、ASCII 半宽）换行——接入真实字体前的过渡
+/// 用默认度量（CJK 全宽、ASCII 半宽）换行
 #[allow(dead_code)]
 pub fn wrap_default(text: &str, max_width: f32) -> Vec<LineSpan> {
     wrap_text(text, max_width, &char_width)
@@ -121,8 +120,7 @@ mod tests {
 
     #[test]
     fn wrap_skips_space_at_line_start() {
-        // 断点正好落在空格上时，空格被跳过，下一行直接从后面的字开始
-        // 每个字符宽 16、最大宽 64，一行放 4 个字符："aaaa bb" 断成 "aaaa" 和 "bb"
+        // 断点正好落在空格上时，空格被跳过，下一行直接从后面的字开始；每个字符宽 16、最大宽 64，一行放 4 个字符："aaaa bb" 断成 "aaaa" 和 "bb"
         let lines = wrap_text("aaaa bb", 64.0, &uniform);
         assert_eq!(lines.len(), 2);
         assert_eq!(&"aaaa bb"[lines[0].start..lines[0].end], "aaaa");
@@ -166,7 +164,7 @@ mod tests {
 
     #[test]
     fn long_unbreakable_word_hard_breaks() {
-        // 一个没有空格的长英文串：硬截
+        // 一个没有空格的长英文串：强制截断
         let lines = wrap_text("aaaaaaaaaaaaaaaa", 32.0, &uniform); // 每字 16，2 字/行
         assert!(lines.len() >= 8, "should hard-break, got {lines:?}");
     }
@@ -344,8 +342,7 @@ mod raster_tests {
 
     #[test]
     fn bundled_subset_covers_common_chars() {
-        // 直接加载随包字体（绕开全局缓存），常用汉字、标点和 ASCII 都要有真实字形
-        // 缺字时 fontdue 画的是 .notdef 方框，位图同样非空，因此要查字形索引而不能只看位图
+        // 直接加载随包字体（绕开全局缓存），常用汉字、标点和 ASCII 都要有真实字形；缺字时 fontdue 画的是 .notdef 方框，位图同样非空，因此要查字形索引而不能只看位图
         let bytes = std::fs::read("assets/fonts/cjk-subset.ttf")
             .expect("随包字体应存在；缺失时先运行 scripts/fetch_font.sh");
         let font = Font::from_bytes(bytes, FontSettings::default()).expect("随包字体应可解析");

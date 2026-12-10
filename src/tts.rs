@@ -1,7 +1,6 @@
-//! 语音 TTS：用系统自带的语音合成（macOS `say`、Windows SAPI、Linux `espeak`），
-//! 零网络零新增依赖。合成到临时文件后走 `audio` 基座播放；同一时间只播一段，
-//! 新请求排队不叠音；合成失败静默降级只记日志。
-//! 触发面由 config `tts_enabled` 控制（默认关）。
+//! 语音 TTS：用系统自带的语音合成（macOS `say`、Windows SAPI、Linux `espeak`），不联网也不新增依赖。
+//! 合成到临时文件后交给 `audio` 模块播放；同一时间只播一段，新请求排队不会叠在一起；合成失败时降级为静默，只记日志。
+//! 是否朗读由 config `tts_enabled` 控制（默认关闭）。
 
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -10,7 +9,7 @@ use std::sync::{Mutex, OnceLock};
 /// TTS 请求队列的发送端；init 之前 speak 是空操作
 static SENDER: OnceLock<Mutex<Option<mpsc::Sender<String>>>> = OnceLock::new();
 
-/// 启动合成线程；配置未开或无合成器时仍初始化（config 可热改），只是队列空转
+/// 启动合成线程；配置未开或无合成器时仍会初始化（config 可以随时改），只是队列空转
 pub fn init() {
     let (tx, rx) = mpsc::channel::<String>();
     SENDER
@@ -31,7 +30,7 @@ pub fn init() {
         .expect("tts 线程启动失败");
 }
 
-/// 请求朗读一段文字；未初始化或队列满时静默丢弃
+/// 请求朗读一段文字；未初始化时静默丢弃
 pub fn speak(text: &str) {
     let Some(guard) = SENDER.get() else {
         return;
@@ -83,7 +82,7 @@ fn out_path() -> PathBuf {
     std::env::temp_dir().join("ds-pet-tts.wav")
 }
 
-/// 合成到临时文件并交给音频基座播放
+/// 合成到临时文件并交给音频模块播放
 fn synth_and_play(text: &str) -> Result<(), String> {
     let out = out_path();
     let status = synth_command(&out, text)
@@ -165,7 +164,7 @@ mod tests {
         // 真机合成一句中文并播放；CI（linux）不跑此用例
         std::fs::write("/tmp/ds-pet-tts-test.txt", b"").ok();
         let r = synth_and_play("测试");
-        // 只断言合成阶段成功（播放交给 audio 基座，无设备也为空操作）
+        // 只断言合成阶段成功（播放交给 audio 模块，无设备也为空操作）
         assert!(r.is_ok(), "{r:?}");
         assert!(out_path().is_file());
         cleanup();

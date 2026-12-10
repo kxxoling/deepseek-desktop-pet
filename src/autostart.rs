@@ -1,8 +1,8 @@
 //! 开机自启：向操作系统登记用户级自启项，不需要管理员权限。
 //! 三个平台的登记处不同——macOS 写 `~/Library/LaunchAgents/` 下的 plist 文件，Windows 写注册表当前用户下的 `Run` 项，Linux 写 `~/.config/autostart/` 下的 desktop 文件。
-//! 内容生成与解析都是纯函数，实际读写按平台分包；开启与关闭幂等，启动时顺带清理指向失效路径的旧自启项。
+//! 内容生成与解析都是纯函数，实际读写按平台分开实现；开启与关闭幂等，启动时顺带清理指向失效路径的旧自启项。
 
-/// 自启项的统一标识：macOS 作 plist 的 Label，Windows 作注册表值名，由各平台的文件名/键名派生
+/// 自启项的统一标识：macOS 作 plist 的 Label，Windows 作注册表值名；各平台的文件名和值名都由它派生
 pub const AUTOSTART_ID: &str = "com.ds-pet";
 
 /// macOS 的自启登记文件（LaunchAgent plist）内容
@@ -174,8 +174,7 @@ fn write_file(content: String) -> bool {
 
 #[cfg(target_os = "windows")]
 pub mod windows_registry {
-    //! 注册表自启项（当前用户 `Run` 项）读写。用 windows crate（已是依赖）
-    //! 的注册表 feature，不另引 winreg。
+    //! 注册表自启项（当前用户 `Run` 项）读写。用 windows crate（已是依赖）的注册表 feature，不另引 winreg。
 
     use windows::Win32::System::Registry::{
         HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
@@ -379,7 +378,7 @@ X-GNOME-Autostart-enabled=true
         );
     }
 
-    // 文件路径生成（macOS 口径）
+    // 文件路径按 macOS 的约定生成
     #[cfg(not(target_os = "windows"))]
     #[test]
     fn entry_path_matches_platform_convention() {

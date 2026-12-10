@@ -1,7 +1,6 @@
 //! 日志落盘：stderr 双写 + panic 捕获，日志文件可供用户作为 issue 附件。
 //!
-//! 位置（`DS_PET_LOG_DIR` 可覆盖）：macOS `~/Library/Logs/ds-pet/`、
-//! Windows `%LOCALAPPDATA%\ds-pet\logs\`、Linux `$XDG_STATE_HOME/ds-pet/logs/`。
+//! 位置（`DS_PET_LOG_DIR` 可覆盖）：macOS `~/Library/Logs/ds-pet/`、Windows `%LOCALAPPDATA%\ds-pet\logs\`、Linux `$XDG_STATE_HOME/ds-pet/logs/`。
 //! 追加写入，超 1MB 轮转为 `ds-pet.log.old`（保留一代）。时间戳为 UTC。
 
 use std::io::Write as _;

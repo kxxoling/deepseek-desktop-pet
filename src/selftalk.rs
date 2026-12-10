@@ -57,7 +57,7 @@ pub fn pick_line(lines: &[String], last: Option<&str>, roll: f64) -> String {
     candidates[idx].clone()
 }
 
-/// 单击回应是否说话：开关打开且随机值落在概率内；概率越界时钳制到 0.0–1.0
+/// 点击回应是否说话：开关打开且随机值落在概率内；概率超出 0–1 时取边界值
 pub fn should_talk_on_click(enabled: bool, chance: f64, roll: f64) -> bool {
     enabled && roll < chance.clamp(0.0, 1.0)
 }
@@ -67,7 +67,7 @@ pub fn should_show_image(has_images: bool, chance: f64, roll: f64) -> bool {
     has_images && roll < chance.clamp(0.0, 1.0)
 }
 
-/// 列出目录里的 png；排序保证 roll 与文件的对应关系稳定，目录不存在视作没有图
+/// 列出目录里的 png；排序保证同一个随机值总是对应同一个文件，目录不存在视作没有图
 pub fn image_files_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(dir).map_or_default(|rd| {
         rd.filter_map(std::result::Result::ok)
@@ -117,7 +117,6 @@ pub fn next_interval_secs(min_secs: f64, max_secs: f64, roll: f64) -> f64 {
     min_secs + (max_secs - min_secs) * roll.clamp(0.0, 1.0)
 }
 
-/// 从 config 读取台词列表，没配就用默认的
 /// 根据配置值决定用哪套台词：配了非空列表就用它，没配就用默认的
 pub fn lines_from(config_lines: Option<Vec<String>>) -> Vec<String> {
     match config_lines {
@@ -203,7 +202,7 @@ mod tests {
         assert!(!should_show_image(false, 1.0, 0.0));
         assert!(should_show_image(true, chance, 0.0));
         assert!(!should_show_image(true, chance, chance));
-        // 概率越界钳制
+        // 概率超出 0–1 时取边界值
         assert!(!should_show_image(true, 0.0, 0.0));
         assert!(should_show_image(true, 1.0 + chance, 1.0 - chance / 4.0));
     }
@@ -259,7 +258,7 @@ mod tests {
         // 随机值落在概率内才说；正好落在边界上不算
         assert!(should_talk_on_click(true, chance, 0.0));
         assert!(!should_talk_on_click(true, chance, chance));
-        // 概率越界时钳制：0 或负数永远不说，超过 1 等于全说
+        // 概率超出范围时取边界值：0 或负数永远不说，超过 1 等于全说
         assert!(!should_talk_on_click(true, 0.0, 0.0));
         assert!(!should_talk_on_click(true, -chance, 0.0));
         assert!(should_talk_on_click(true, 1.0 + chance, 1.0 - chance / 4.0));

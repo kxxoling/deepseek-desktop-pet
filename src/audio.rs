@@ -1,5 +1,5 @@
-//! 音频输出基座：全局持有一个输出流，按字节数据播放音效。
-//! 选型 rodio（纯 Rust、基于 `cpal`）：API 规模适中，`cpal` 过底层、`kira` 偏游戏引擎。
+//! 音频输出：全局持有一个输出流，按字节数据播放音效。
+//! 选型 rodio（纯 Rust、基于 `cpal`）：API 规模适中，`cpal` 过于底层、`kira` 偏向游戏引擎。
 //! 无音频设备的机器（CI）上初始化失败只记日志，播放调用全部变空操作。
 
 use std::io::Cursor;
@@ -37,7 +37,7 @@ pub fn play(data: &[u8], volume: f32) {
     }
 }
 
-/// 配置里的音量百分数（0–100）映射为线性增益，越界钳制到 0.0–1.0
+/// 配置里的音量百分数（0–100）映射为线性增益，超出范围的值取边界值
 pub fn volume_from_percent(p: f64) -> f32 {
     (p / 100.0).clamp(0.0, 1.0) as f32
 }
@@ -98,7 +98,7 @@ mod tests {
         assert_eq!(volume_from_percent(0.0), 0.0);
         assert_eq!(volume_from_percent(half), (half / 100.0) as f32);
         assert_eq!(volume_from_percent(100.0), 1.0);
-        // 越界值钳到边界内
+        // 超出范围的值取边界值
         assert_eq!(volume_from_percent(half * 4.0), 1.0);
         assert_eq!(volume_from_percent(-half), 0.0);
     }

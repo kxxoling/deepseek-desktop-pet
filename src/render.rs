@@ -1,8 +1,7 @@
 //! 薄渲染层：全局共享一套 wgpu 设备，每窗一个 surface + 一张纹理，纹理按内容的像素尺寸创建。
 //!
-//! 渲染路径：帧 RGBA（直通 alpha）→ `queue.write_texture` → 全屏三角形
-//! nearest 采样放大 → surface。clear (0,0,0,0)、无混合覆盖写（alpha 通道
-//! 一并写入），配合 `pick_alpha_mode` 选出的透明合成模式实现透明窗口逐像素合成。
+//! 渲染路径：帧 RGBA（直通 alpha）→ `queue.write_texture` → 全屏三角形 nearest 采样放大 → surface。
+//! clear (0,0,0,0)、无混合覆盖写（alpha 通道一并写入），配合 `pick_alpha_mode` 选出的透明合成模式实现透明窗口逐像素合成。
 //! 内容的尺寸由调用方给出（宠物窗口是 320×180 的帧，气泡窗口是每一页的像素），窗口的尺寸只决定内容画到屏幕上有多大。
 
 use std::sync::Arc;
@@ -29,10 +28,10 @@ pub fn squash_scale(t_ms: f64) -> f64 {
 pub const PROBE_ANGLE_DEG: f64 = 45.0;
 /// 探头自动退回的时长（秒）
 pub const PROBE_RETREAT_SECS: f64 = 5.0;
-/// 松手时距屏幕左右边缘多近才进入探头（逻辑点）
+/// 松手时距屏幕左右边缘多近才进入探头姿态（逻辑像素）
 pub const PROBE_EDGE_MARGIN: f64 = 40.0;
 
-/// 松手时按窗口与屏幕边缘的关系决定是否进入探头。
+/// 松手时按窗口与屏幕边缘的关系决定是否进入探头姿态。
 /// 返回姿态角：靠近左边缘时为 -45°（身体向左倾），靠近右边缘时为 +45°，不在边缘附近返回 None
 pub fn probe_angle_at(win_x: f64, win_w: f64, screen_w: f64) -> Option<f64> {
     let left_gap = win_x;
@@ -131,7 +130,7 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
 }
 ";
 
-/// alpha 合成模式：`DS_ALPHA`（post/pre/auto）在能力支持时生效，否则回退 Post → Pre → Auto。
+/// alpha 合成模式：`DS_ALPHA`（post/pre/auto）在平台支持时生效，否则回退 Post → Pre → Auto。
 /// wgpu 31 起 Metal 不再提供 `PostMultiplied`，走 Metal 时落在 `PreMultiplied`，合成行为与此前相同
 #[cfg(not(target_os = "windows"))]
 fn pick_alpha_mode(supported: &[wgpu::CompositeAlphaMode]) -> wgpu::CompositeAlphaMode {
@@ -166,11 +165,9 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    /// surface 创建要求 instance 持有 display handle（wgpu 31），
-    /// 取自 `event_loop.owned_display_handle()`
+    /// surface 创建要求 instance 持有 display handle（wgpu 31），取自 `event_loop.owned_display_handle()`
     pub fn new(display: winit::event_loop::OwnedDisplayHandle) -> Option<Self> {
-        // 只启用主力后端（Metal/Vulkan/DX12）：GL 后端会把整套系统 GL
-        // 驱动库映射进进程，内存开销过大
+        // 只启用主要后端（Metal/Vulkan/DX12）：GL 后端会把整套系统 GL 驱动库映射进进程，内存开销过大
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::PRIMARY;
         desc.display = Some(Box::new(display));
@@ -249,8 +246,7 @@ impl Gpu {
         Some(self.build_surface(format, frame, (w, h), surface))
     }
 
-    /// Windows：swapchain 无 per-pixel alpha（dx12 后端对普通窗口只支持 Opaque），
-    /// 离屏渲染 + 回读 + 分层窗口合成，无失败点
+    /// Windows：swapchain 没有逐像素 alpha（dx12 后端对普通窗口只支持 Opaque），离屏渲染 + 回读 + 分层窗口合成，这条路径不会失败
     #[cfg(target_os = "windows")]
     pub fn create_surface(&self, window: &Arc<Window>, frame: (u32, u32)) -> PetSurface {
         let size = window.inner_size();
@@ -367,8 +363,7 @@ impl Gpu {
         }
     }
 
-    /// Windows：无 surface，离屏渲染 + 分层窗口
-    /// `frame` 是内容纹理的尺寸，`target` 是离屏目标的尺寸，全屏三角形把内容纹理铺满整个离屏目标
+    /// Windows：无 surface，离屏渲染 + 分层窗口。`frame` 是内容纹理的尺寸，`target` 是离屏目标的尺寸，全屏三角形把内容纹理铺满整个离屏目标
     #[cfg(target_os = "windows")]
     fn build_surface(
         &self,
@@ -495,7 +490,7 @@ impl PetSurface {
         );
     }
 
-    /// 绘制编码（平台无关）：全屏三角形把 320×180 帧纹理放大到目标视图
+    /// 绘制编码（平台无关）：全屏三角形把帧纹理放大到目标视图
     fn encode_blit(&self, gpu: &Gpu, view: &wgpu::TextureView) -> wgpu::CommandEncoder {
         let mut encoder = gpu
             .device

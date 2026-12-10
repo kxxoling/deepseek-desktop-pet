@@ -1,7 +1,6 @@
-//! ds-pet：跨平台桌宠（纯 Rust，winit 0.30 + pixels/wgpu + png 帧序列）
+//! ds-pet：跨平台桌宠（纯 Rust，winit 0.30 + wgpu 渲染帧序列）
 //!
 //! 架构：数据（`Library`/状态机）与窗口分离，`Library` 全局共享、多窗引用同一份解码缓存。
-//! 详见 AGENTS.md / PROMPT.md。
 
 #![cfg_attr(
     all(target_os = "windows", not(debug_assertions)),
@@ -40,13 +39,13 @@ use winit::window::WindowId;
 
 use crate::window::{MAX_PETS, PetWindow, WindowRequest};
 
-/// 事件循环自定义事件（proxy 转发：后台解码线程 / 宠物窗口上抛）
+/// 事件循环的自定义事件（经 proxy 转发，来源是后台解码线程和宠物窗口）
 pub enum UserEvent {
     ClipLoaded(ClipId, Arc<ClipFrames>),
     SpawnPet {
         at: Option<(f64, f64)>,
     },
-    /// 触发播放特殊片段，参数为类名或「类/子分类」
+    /// 触发播放一个 events 类片段，参数为类名或「类/子分类」
     TriggerClip(String),
     /// 对右键菜单目标宠物触发黄金回旋
     SpinPet,
@@ -79,13 +78,12 @@ struct App {
     lib: Arc<Library>,
     /// 可用角色（内置 + 外部目录）
     characters: Vec<CharacterEntry>,
-    /// 当前角色 id（config `character`，缺省内置）
+    /// 当前角色 id（config `character`，默认是内置角色）
     current_character: String,
     /// 全部桌宠当前是否隐藏；隐藏时不播动画、不算物理
     pets_hidden: bool,
     /// 全屏自动隐藏的上次检测时刻（2 秒轮询一次）
     fullscreen_check_at: Instant,
-    /// 当前显示的气泡窗口（一次最多一个，新的替换旧的）
     /// 当前显示的气泡窗口（一次最多一个；后续消息进队列排队）
     bubble: Option<crate::bubble_window::BubbleWindow>,
     /// 气泡消息队列，每条带上来源宠物的窗口 id，展示时据此定位
@@ -280,8 +278,7 @@ const POWER_ON_SECS: i64 = 30;
 /// 音量档位（步进 10%）
 const VOLUME_LEVELS: [i64; 10] = [100, 90, 80, 70, 60, 50, 40, 30, 20, 10];
 
-/// 「设置」子菜单：不透明度与播放速率按档位选取（当前档带「✓」前缀），
-/// 三个开关用勾选项；改动即时生效，无需重启
+/// 「设置」子菜单：不透明度与播放速率按档位选取（当前档带「✓」前缀），开关用勾选项；改动即时生效，无需重启
 #[allow(clippy::too_many_lines)] // 菜单内容的罗列，拆成小函数反而难读
 fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
     MenuItemDef::Submenu {
@@ -463,7 +460,7 @@ fn tray_menu_defs(
     defs
 }
 
-/// 菜单里使用的角色条目：把角色发现的结果整理成纯数据，让菜单构建保持无副作用
+/// 菜单里使用的角色条目：把扫描到的角色整理成纯数据，让菜单构建保持无副作用
 struct CharacterEntry {
     id: String,
     display_name: String,
@@ -477,7 +474,7 @@ fn append_character_submenu(defs: &mut Vec<MenuItemDef>, chars: &[CharacterEntry
     let children = chars
         .iter()
         .map(|c| {
-            // 当前角色用「✓」前缀标记（勾选组件的点击事件在弹出菜单里不可靠，改用普通项）
+            // 当前角色用「✓」前缀标记（勾选项的点击事件在弹出菜单里不可靠，改用普通项）
             let label = if c.id == current {
                 format!("✓ {}", c.display_name)
             } else {
@@ -517,7 +514,7 @@ fn menu_item(id: &str, label: &str) -> muda::MenuItem {
     muda::MenuItem::with_id(muda::MenuId::new(id), label, true, None)
 }
 
-/// Menu 与 Submenu 的 append 收口，递归构建子菜单用
+/// 把 Menu 与 Submenu 的 append 统一成一个入口，递归构建子菜单用
 trait AppendItem {
     fn append_item(&self, item: &dyn muda::IsMenuItem) -> muda::Result<()>;
 }
@@ -534,7 +531,7 @@ impl AppendItem for muda::Submenu {
     }
 }
 
-/// 按注册表递归构建菜单
+/// 按菜单定义递归构建菜单
 fn append_defs(menu: &impl AppendItem, defs: &[MenuItemDef]) -> muda::Result<()> {
     for def in defs {
         match def {
@@ -649,7 +646,7 @@ fn default_spawn_pos(event_loop: &ActiveEventLoop) -> (f64, f64) {
     }
 }
 
-/// 物理世界的地面边界取主屏逻辑尺寸（拿不到显示器时给一个常见值兜底）
+/// 物理世界的地面边界取主屏的逻辑像素尺寸（拿不到显示器时给一个常见值兜底）
 fn monitor_bounds(mon: Option<winit::monitor::MonitorHandle>) -> physics::Bounds {
     match mon {
         Some(m) => {
@@ -695,7 +692,7 @@ fn fingerprint_of(m: &winit::monitor::MonitorHandle) -> String {
     positions::monitor_fingerprint(m.name().as_deref(), (m.size().width, m.size().height))
 }
 
-/// 把显示器内坐标换算成全局逻辑坐标（并夹在该显示器范围内）
+/// 把显示器内坐标换算成全局逻辑坐标（并限制在该显示器范围内）
 fn monitor_relative_to_global(m: &winit::monitor::MonitorHandle, x: f64, y: f64) -> (f64, f64) {
     let scale = m.scale_factor();
     let origin: winit::dpi::LogicalPosition<f64> = m.position().to_logical(scale);
@@ -1173,7 +1170,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             _ => {
-                // 点击气泡翻页，已是末页则关闭。气泡窗不在宠物列表里，需要在这里单独处理
+                // 点击气泡翻页，已是末页则关闭。气泡窗口不在宠物列表里，需要在这里单独处理
                 if let WindowEvent::MouseInput {
                     state: ElementState::Pressed,
                     button: MouseButton::Left,
@@ -1285,8 +1282,7 @@ impl ApplicationHandler<UserEvent> for App {
             bubble.follow(pos, size);
         }
 
-        // 每 2 秒检测一次全屏，有应用全屏时自动隐藏，退出全屏后恢复
-        // （只做显示/隐藏切换，不覆盖用户手动隐藏的状态）
+        // 每 2 秒检测一次全屏，有应用全屏时自动隐藏，退出全屏后恢复（只做显示/隐藏切换，不覆盖用户手动隐藏的状态）
         if now.duration_since(self.fullscreen_check_at).as_secs_f64() >= 2.0 {
             self.fullscreen_check_at = now;
             let fullscreen = platform::any_app_fullscreen();
@@ -1543,7 +1539,7 @@ fn main() {
 mod tests {
     use super::*;
 
-    /// 深度收集注册表里的全部菜单项 id（含子菜单）
+    /// 递归收集菜单定义里的全部菜单项 id（含子菜单）
     fn collect_ids<'a>(defs: &'a [MenuItemDef], ids: &mut Vec<&'a str>) {
         for def in defs {
             match def {
@@ -1579,8 +1575,7 @@ mod tests {
         let tray_defs = tray_menu_defs(false, &[], "shenshen", &snap());
         let mut tray = Vec::new();
         collect_ids(&tray_defs, &mut tray);
-        // 顶层：右键七项、托盘五项（各含自启、回旋与设置）；统计是深收集，
-        // 「设置」子树贡献 41 项（不透明度 6 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6）
+        // 顶层：右键八项、托盘五项（都含自启与设置，只有右键含回旋）；这里统计的是全部层级，「设置」子树贡献 41 项（不透明度 6 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6）
         assert_eq!(ctx.len(), 48);
         assert_eq!(tray.len(), 45);
         assert!(ctx.contains(&MENU_CLOSE));
@@ -1680,7 +1675,7 @@ mod tests {
 
     #[test]
     fn character_submenu_only_with_multiple() {
-        // 单角色不出现子菜单，结构不变（右键7项、托盘5项，含自启、回旋与设置）
+        // 单角色不出现子菜单，结构不变（右键 8 项、托盘 5 项，都含自启与设置）
         let one = [char_entry("shenshen", "shenshen")];
         assert_eq!(
             context_menu_defs(&[], false, &one, "shenshen", &snap()).len(),
@@ -1693,7 +1688,7 @@ mod tests {
             char_entry("test", "测试角色"),
         ];
         let defs = context_menu_defs(&[], false, &two, "test", &snap());
-        // 顺序：新增/关闭/黄金回旋/日志/自启/设置/角色/退出
+        // 顺序：新增/隐藏/关闭/黄金回旋/日志/自启/设置/角色/退出
         let MenuItemDef::Submenu { label, children } = &defs[7] else {
             panic!("第八项应为角色子菜单");
         };

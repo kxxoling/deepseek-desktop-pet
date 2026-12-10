@@ -1,4 +1,4 @@
-//! 角色：从 manifest.json 解析元数据；发现可用角色（内置 + 用户目录下的外部角色）。
+//! 角色：从 manifest.json 解析元数据；扫描可用角色（内置 + 用户目录下的外部角色）。
 
 use std::path::{Path, PathBuf};
 
@@ -23,7 +23,7 @@ const FULL_FRAME: FrameBox = FrameBox {
     y1: FRAME_H as f64,
 };
 
-/// 头部缺省值取身体框的上缘 45%，口径来自上游
+/// 头部的默认值取身体框的上缘 45%，这个比例来自上游
 fn head_fallback(body: FrameBox) -> FrameBox {
     FrameBox {
         y1: body.y0 + (body.y1 - body.y0) * 0.45,
@@ -54,16 +54,16 @@ fn parse_manifest_box(v: Option<&serde_json::Value>) -> Option<FrameBox> {
     })
 }
 
-/// 角色元数据；范围框以参数形式提供，供需要的功能注入
+/// 角色元数据；身体框和头部框以参数形式提供，供需要的功能注入
 #[derive(Debug, Clone, PartialEq)]
 pub struct CharacterMeta {
     /// 角色标识来自目录名，统一用 `/` 分隔
     pub id: String,
     /// 显示名，取 manifest 的 `display_name` 或 `name` 字段，没有就用 id
     pub display_name: String,
-    /// 身体框，320×180 帧内坐标，缺省为整帧
+    /// 身体框，320×180 帧内坐标，默认为整帧
     pub body_box: FrameBox,
-    /// 头部框，缺省取 `body_box` 的上缘 45%
+    /// 头部框，默认取 `body_box` 的上缘 45%
     pub head_box: FrameBox,
 }
 
@@ -103,7 +103,7 @@ impl CharacterMeta {
 /// 内置角色的标识，目前只有 shenshen 一个
 pub const BUILTIN_CHARACTER_ID: &str = "shenshen";
 
-// ---------- 多角色发现 ----------
+// ---------- 扫描可用角色 ----------
 
 /// 一个可用角色：资产根加元数据
 #[allow(dead_code)]
@@ -144,7 +144,7 @@ fn platform_characters_root() -> Option<PathBuf> {
     }
 }
 
-/// 发现可用角色：内置角色排第一，外部目录下的角色按名字排序，与内置同名的跳过
+/// 扫描可用角色：内置角色排第一，外部目录下的角色按名字排序，与内置同名的跳过
 #[allow(dead_code)]
 pub fn discover_characters(builtin_root: &Path, external_root: &Path) -> Vec<Character> {
     let mut out = Vec::new();
@@ -197,11 +197,11 @@ mod tests {
         std::fs::write(meta_dir.join("manifest.json"), content).unwrap();
     }
 
-    /// 上游标定的身体范围 [212,60,428,330]（640×360 坐标）乘 0.5 换算
+    /// 上游标定的身体框 [212,60,428,330]（640×360 坐标）乘 0.5 换算
     const BODY: [f64; 4] = [212.0 * 0.5, 60.0 * 0.5, 428.0 * 0.5, 330.0 * 0.5];
-    /// 上游标定的头部范围 [185,60,436,195] 乘 0.5 换算
+    /// 上游标定的头部框 [185,60,436,195] 乘 0.5 换算
     const HEAD: [f64; 4] = [185.0 * 0.5, 60.0 * 0.5, 436.0 * 0.5, 195.0 * 0.5];
-    /// 身体范围上缘 45% 处的头部范围
+    /// 身体框上缘 45% 处的头部框
     const BODY_TOP45: [f64; 4] = [
         BODY[0],
         BODY[1],
@@ -281,7 +281,7 @@ mod tests {
             CharacterMeta::load(&root, "x").body_box,
             [0.0, 0.0, 320.0, 180.0],
         );
-        // 头部字段坏但身体字段好：头部回退到身体范围的上缘 45%
+        // 头部字段坏但身体字段好：头部回退到身体框的上缘 45%
         write_manifest(&root, r#"{"body_box":[212,60,428,330],"head_box":[9]}"#);
         let m = CharacterMeta::load(&root, "x");
         box_eq(m.body_box, BODY);
@@ -324,7 +324,7 @@ mod tests {
             found.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
             vec!["shenshen", "alpha", "miko"]
         );
-        // 内置角色没有 manifest 文件时，范围框回退为整个画面
+        // 内置角色没有 manifest 文件时，身体框回退为整个画面
         assert_eq!(
             found[0].meta.body_box,
             FrameBox {
@@ -395,7 +395,7 @@ mod tests {
 
     #[test]
     fn external_root_platform_convention() {
-        // 三平台目录期望写死断言（AGENTS 规则 6）
+        // 三平台目录期望写死断言
         let p = external_characters_root();
         #[cfg(target_os = "macos")]
         assert!(p.ends_with("Library/Application Support/ds-pet/characters"));

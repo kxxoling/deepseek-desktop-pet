@@ -1,9 +1,7 @@
 //! 用户级 JSON 配置的读写，进程内全局共享。
 //!
-//! 文件默认放在各平台的用户目录（`DS_PET_CONFIG` 可覆盖路径）；保存先写
-//! 临时文件再 rename，崩溃不留半个文件；损坏的配置回退默认值，原文件
-//! 改名 `config.json.broken` 备查。键值是开放结构：加配置项只需在调用处
-//! 读写新键名，不需要改这个文件。
+//! 文件默认放在各平台的用户目录（`DS_PET_CONFIG` 可覆盖路径）；保存先写临时文件再 rename，崩溃不留半个文件；损坏的配置回退默认值，原文件改名 `config.json.broken` 备查。
+//! 键值是开放结构：加配置项只需在调用处读写新键名，不需要改这个文件。
 
 #![allow(dead_code)]
 
@@ -216,7 +214,7 @@ pub fn get_str(key: &str) -> Option<String> {
 pub const OPACITY_MIN: f64 = 0.1;
 pub const OPACITY_MAX: f64 = 1.0;
 
-/// 把不透明度钳制到合法范围，窗口层直接使用这个结果
+/// 把不透明度限制在合法范围内，窗口层直接使用这个结果
 pub fn clamp_opacity(v: f64) -> f64 {
     v.clamp(OPACITY_MIN, OPACITY_MAX)
 }
