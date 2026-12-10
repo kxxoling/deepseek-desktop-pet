@@ -15,6 +15,9 @@ pub const BUBBLE_IMAGE_BASE: f64 = 160.0;
 pub const BUBBLE_IMAGE_SCALE_MIN: f64 = 0.5;
 pub const BUBBLE_IMAGE_SCALE_MAX: f64 = 3.0;
 
+/// 配图大小的三档
+pub const IMAGE_SCALE_LEVELS: [(&str, f64); 3] = [("小", 0.75), ("中", 1.0), ("大", 1.5)];
+
 /// 消息优先级：高的先显示
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[allow(dead_code)]
@@ -366,6 +369,13 @@ mod tests {
     fn pixel_at(pixels: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
         let i = (y * w + x) as usize * 4;
         [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+    }
+
+    #[test]
+    fn image_scale_levels_within_clamp_range() {
+        for (_, v) in IMAGE_SCALE_LEVELS {
+            assert!((BUBBLE_IMAGE_SCALE_MIN..=BUBBLE_IMAGE_SCALE_MAX).contains(&v));
+        }
     }
 
     #[test]

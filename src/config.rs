@@ -221,6 +221,20 @@ pub fn clamp_opacity(v: f64) -> f64 {
     v.clamp(OPACITY_MIN, OPACITY_MAX)
 }
 
+/// 数值离哪一档最近就归哪一档；用于把配置里的数值对到菜单档位上（等距时取靠前的档）
+pub fn nearest_level(levels: &[f64], value: f64) -> usize {
+    let mut best = 0;
+    let mut best_dist = f64::INFINITY;
+    for (i, lv) in levels.iter().enumerate() {
+        let dist = (lv - value).abs();
+        if dist < best_dist {
+            best = i;
+            best_dist = dist;
+        }
+    }
+    best
+}
+
 /// 写入并立即保存到磁盘；失败只记日志，不影响内存值
 pub fn set(key: &str, value: impl Into<Value>) {
     let g = global();

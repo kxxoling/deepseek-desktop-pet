@@ -30,6 +30,18 @@ fn temp_root(tag: &str) -> PathBuf {
 }
 
 #[test]
+fn nearest_level_picks_closest() {
+    let levels = [0.10, 0.30, 0.40];
+    assert_eq!(nearest_level(&levels, 0.31), 1);
+    assert_eq!(nearest_level(&levels, 0.05), 0);
+    assert_eq!(nearest_level(&levels, 0.9), 2);
+    // 精确等距时取靠前的档（用 0/1/0.5 避开小数误差）
+    assert_eq!(nearest_level(&[0.0, 1.0], 0.5), 0);
+    // 空档位表退回第 0 档
+    assert_eq!(nearest_level(&[], 0.5), 0);
+}
+
+#[test]
 fn defaults_and_value_roundtrip() {
     let mut c = Config::default();
     assert_eq!(c.version(), CURRENT_VERSION);
