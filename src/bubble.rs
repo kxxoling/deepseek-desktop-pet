@@ -205,6 +205,14 @@ pub fn render_bubble_pixels(
     pixels
 }
 
+/// 在一页气泡像素的下方补上透明的行，补到给定的高度，宽度不变。
+/// 各页的行数不同，高度也不同，而窗口和纹理是按最大的一页创建的，所以上传前要先补到同一个尺寸
+pub fn pad_to_height(pixels: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let mut out = pixels.to_vec();
+    out.resize((width * height * 4) as usize, 0);
+    out
+}
+
 // ---------- 配图 ----------
 
 /// 图片的显示尺寸：较长边缩到基准尺寸再乘配置系数（系数超出 0.5–3.0 时按边界值），宽高比保持不变
@@ -521,6 +529,46 @@ mod tests {
         let (w, h) = bubble_size(1, 16.0);
         assert_eq!(w, BUBBLE_MAX_WIDTH);
         assert!((h - (16.0 * 1.3 + 24.0)).abs() < 0.01);
+    }
+
+    #[test]
+    fn pad_to_height_extends_short_pages_with_transparent_rows() {
+        // 全角字的宽度等于字号，所以一行正好放 per_line 个字；文本取 6 行的字数再多 4 个字，换行后是 7 行。
+        // 一页最多放 5 行（BUBBLE_LINES_PER_PAGE），7 行被分成 5 行和 2 行两页，两页的高度不同，正好用来检验补行
+        let font_size = 16.0;
+        let per_line = ((BUBBLE_MAX_WIDTH - BUBBLE_PADDING * 2.0) / font_size) as usize;
+        let text = "字".repeat(per_line * 6 + 4);
+        let lines =
+            crate::text::wrap_default(&text, (BUBBLE_MAX_WIDTH - BUBBLE_PADDING * 2.0) as f32);
+        // 前 6 行每行放满，第 7 行只有多出来的 4 个字
+        let chars_per_line: Vec<usize> = lines
+            .iter()
+            .map(|line| text[line.start..line.end].chars().count())
+            .collect();
+        assert_eq!(
+            chars_per_line,
+            vec![per_line; 6].into_iter().chain([4]).collect::<Vec<_>>()
+        );
+        let pages = paginate(&lines);
+        assert_eq!(
+            pages.iter().map(Vec::len).collect::<Vec<_>>(),
+            [BUBBLE_LINES_PER_PAGE, 2]
+        );
+
+        let width = BUBBLE_MAX_WIDTH as u32;
+        let tallest = pages
+            .iter()
+            .map(|page| bubble_size(page.len(), font_size).1 as u32)
+            .max()
+            .unwrap();
+        for page in &pages {
+            let pixels = render_bubble_pixels(&text, page, font_size);
+            let padded = pad_to_height(&pixels, width, tallest);
+            // 补齐后每一页都是最高那一页的尺寸；原有的像素原样保留，补出来的行是透明的
+            assert_eq!(padded.len(), (width * tallest * 4) as usize);
+            assert_eq!(&padded[..pixels.len()], pixels.as_slice());
+            assert!(padded[pixels.len()..].iter().all(|&b| b == 0));
+        }
     }
 }
 #[test]
