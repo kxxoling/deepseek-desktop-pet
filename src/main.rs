@@ -133,7 +133,7 @@ const MENU_ANIM_PREFIX: &str = "app.anim.";
 const MENU_CHAR_PREFIX: &str = "app.char.";
 /// 黄金回旋菜单项
 const MENU_SPIN: &str = "app.spin";
-/// 设置菜单项 ID 前缀；后接「设置名.值」（值为整数百分比，避免小数点歧义）
+/// 设置菜单项 ID 前缀。开关项在它后面只接设置名；其余设置项接「设置名.值」，值是整数，免得 ID 里出现小数点
 const MENU_SET_PREFIX: &str = "app.set.";
 /// 隐藏/显示桌宠菜单项
 const MENU_HIDE: &str = "app.hide";
@@ -169,6 +169,11 @@ fn check(id: &str, label: &str, checked: bool) -> MenuItemDef {
         label: label.to_string(),
         checked,
     }
+}
+
+/// 把去掉前缀的设置项 ID 拆成设置名和值：开关项只有设置名，如 `lock`，此时值是空串；其余设置项是「设置名.值」，如 `opacity.80`
+fn split_setting_id(id: &str) -> (&str, &str) {
+    id.split_once('.').unwrap_or((id, ""))
 }
 
 /// 右键菜单；events 类有子分类时，追加「动画」子菜单逐项触发
@@ -537,11 +542,12 @@ fn append_defs(menu: &impl AppendItem, defs: &[MenuItemDef]) -> muda::Result<()>
                 menu.append_item(&menu_item(id, label))?;
             }
             MenuItemDef::Check { id, label, checked } => {
+                // 构造函数最后两个布尔参数依次是「能否点击」和「是否勾选」
                 menu.append_item(&muda::CheckMenuItem::with_id(
                     muda::MenuId::new(id),
                     label,
-                    *checked,
                     true,
+                    *checked,
                     None,
                 ))?;
             }
@@ -886,10 +892,7 @@ impl App {
     /// 应用设置菜单的一项改动：写入 config，对所有窗口立即生效，并重建两处菜单刷新显示
     #[allow(clippy::too_many_lines)] // 一个设置项一个分支的平铺写法
     fn apply_setting(&mut self, rest: &str) {
-        let Some((name, value)) = rest.split_once('.') else {
-            log::debug!("无法解析的设置项：{rest}");
-            return;
-        };
+        let (name, value) = split_setting_id(rest);
         let percent = value.parse::<i64>().ok().and_then(|v| {
             (1..=200)
                 .contains(&v)
@@ -1799,5 +1802,100 @@ mod tests {
             context_menu_defs(&[], false, &[], "shenshen", &snap()).len(),
             8
         );
+    }
+
+    /// 测试线程里创建不了 muda 的 Menu，用它代替真菜单，把添加进来的勾选项逐个记下 ID、能否点击和是否勾选
+    struct CheckRecorder(std::cell::RefCell<Vec<RecordedCheck>>);
+
+    #[derive(Debug, PartialEq)]
+    struct RecordedCheck {
+        id: String,
+        enabled: bool,
+        checked: bool,
+    }
+
+    impl AppendItem for CheckRecorder {
+        fn append_item(&self, item: &dyn muda::IsMenuItem) -> muda::Result<()> {
+            if let muda::MenuItemKind::Check(check) = item.kind() {
+                self.0.borrow_mut().push(RecordedCheck {
+                    id: check.id().as_ref().to_string(),
+                    enabled: check.is_enabled(),
+                    checked: check.is_checked(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn check_items_are_clickable_and_marked_only_when_on() {
+        let defs = vec![
+            check("off", "关", false),
+            check("on", "开", true),
+            item("plain", "隐藏桌宠"),
+        ];
+        let recorder = CheckRecorder(std::cell::RefCell::new(Vec::new()));
+        append_defs(&recorder, &defs).unwrap();
+        // 两个开关都要能点击，只有打开的那个显示为已勾选；「隐藏桌宠」不是勾选项，不会被记下
+        assert_eq!(
+            recorder.0.into_inner(),
+            vec![
+                RecordedCheck {
+                    id: "off".to_string(),
+                    enabled: true,
+                    checked: false,
+                },
+                RecordedCheck {
+                    id: "on".to_string(),
+                    enabled: true,
+                    checked: true,
+                },
+            ]
+        );
+    }
+
+    /// 供测试逐个检查设置菜单里 ID 的形式：把菜单定义里的 ID 按类别收进两个列表，子菜单里也会找，`switches` 放勾选项的，`choices` 放其余菜单项的
+    fn collect_settings_ids<'a>(
+        def: &'a MenuItemDef,
+        switches: &mut Vec<&'a str>,
+        choices: &mut Vec<&'a str>,
+    ) {
+        match def {
+            MenuItemDef::Check { id, .. } => switches.push(id),
+            MenuItemDef::Item { id, .. } => choices.push(id),
+            MenuItemDef::Submenu { children, .. } => {
+                for child in children {
+                    collect_settings_ids(child, switches, choices);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_ids_split_into_name_and_level() {
+        assert_eq!(split_setting_id("opacity.80"), ("opacity", "80"));
+        assert_eq!(split_setting_id("lock"), ("lock", ""));
+
+        // 菜单里的设置项分两类，ID 的形式不同：开关只有设置名，如 app.set.lock；不透明度、音量这类要从几个值里选一项的设置是「设置名.值」，如 app.set.opacity.80。
+        // apply_setting 按这个形式解析两类 ID，这里逐个检查，确认菜单里没有格式不对的 ID
+        let settings = settings_submenu(&snap());
+        let (mut switches, mut choices) = (Vec::new(), Vec::new());
+        collect_settings_ids(&settings, &mut switches, &mut choices);
+        assert!(switches.contains(&"app.set.lock") && choices.contains(&"app.set.opacity.100"));
+        for id in switches {
+            let rest = id.strip_prefix(MENU_SET_PREFIX).unwrap();
+            assert_eq!(
+                split_setting_id(rest),
+                (rest, ""),
+                "开关的 ID 应该只有设置名：{id}"
+            );
+        }
+        for id in choices {
+            let (name, value) = split_setting_id(id.strip_prefix(MENU_SET_PREFIX).unwrap());
+            assert!(
+                !name.is_empty() && !value.is_empty(),
+                "ID 应该是「设置名.值」的形式：{id}"
+            );
+        }
     }
 }
