@@ -1086,6 +1086,11 @@ impl PetWindow {
         Some((pos, (WIN_W, WIN_H)))
     }
 
+    /// 窗口当前的缩放系数（逻辑像素到物理像素）
+    pub fn scale_factor(&self) -> f64 {
+        self.window.scale_factor()
+    }
+
     /// 位置存档的快照：显示器指纹加显示器内逻辑坐标
     pub fn position_snapshot(&self) -> Option<crate::positions::PetPos> {
         let m = self.window.current_monitor()?;

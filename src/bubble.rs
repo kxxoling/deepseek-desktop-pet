@@ -7,6 +7,8 @@ pub const BUBBLE_DURATION_SECS: f64 = 5.0;
 pub const BUBBLE_MAX_WIDTH: f64 = 280.0;
 /// 气泡内边距（逻辑像素）
 pub const BUBBLE_PADDING: f64 = 12.0;
+/// 文字气泡的基准字号（逻辑像素）。高 DPI 下按窗口缩放系数放大字号、按物理像素光栅化，宽度和内边距随字号等比放大
+pub const BUBBLE_FONT_SIZE: f64 = 16.0;
 /// 每页最多显示的行数（超出分页）
 pub const BUBBLE_LINES_PER_PAGE: usize = 5;
 /// 配图较长边的基础显示尺寸（逻辑像素），config `bubble_image_scale` 以它为基准缩放
@@ -146,24 +148,26 @@ pub fn bubble_position(
     (x.max(0.0), y.max(0.0))
 }
 
-/// 计算气泡窗口的尺寸：根据行数和字号
+/// 计算气泡窗口的尺寸：根据行数和字号。字号相对基准放大多少倍，宽度和内边距也放大多少倍
 pub fn bubble_size(line_count: usize, font_size: f64) -> (f64, f64) {
+    let em = font_size / BUBBLE_FONT_SIZE;
     let line_height = font_size * 1.3;
     (
-        BUBBLE_MAX_WIDTH,
-        line_count as f64 * line_height + BUBBLE_PADDING * 2.0,
+        BUBBLE_MAX_WIDTH * em,
+        line_count as f64 * line_height + BUBBLE_PADDING * em * 2.0,
     )
 }
 
-/// 生成气泡的完整像素缓冲：背景半透明白色，文字深灰色
+/// 生成气泡的完整像素缓冲：背景半透明白色，文字深灰色。字号相对基准放大多少倍，宽度和内边距也放大多少倍
 pub fn render_bubble_pixels(
     text: &str,
     lines: &[crate::text::LineSpan],
     font_size: f64,
 ) -> Vec<u8> {
+    let em = font_size / BUBBLE_FONT_SIZE;
     let line_height = (font_size as f32 * 1.3).ceil() as u32;
-    let width = BUBBLE_MAX_WIDTH as u32;
-    let height = (lines.len() as f64 * font_size * 1.3 + BUBBLE_PADDING * 2.0) as u32;
+    let width = (BUBBLE_MAX_WIDTH * em) as u32;
+    let height = (lines.len() as f64 * font_size * 1.3 + BUBBLE_PADDING * em * 2.0) as u32;
 
     let mut pixels = vec![0u8; (width * height * 4) as usize];
     // 背景半透明白色
@@ -177,8 +181,8 @@ pub fn render_bubble_pixels(
     for (i, line) in lines.iter().enumerate() {
         let line_text = &text[line.start..line.end];
         if let Some((glyphs, gw, gh)) = crate::text::rasterize_line(line_text, font_size as f32) {
-            let y_base = BUBBLE_PADDING as usize + i * line_height as usize;
-            let x_base = BUBBLE_PADDING as usize;
+            let y_base = (BUBBLE_PADDING * em) as usize + i * line_height as usize;
+            let x_base = (BUBBLE_PADDING * em) as usize;
             for gy in 0..gh as usize {
                 let py = y_base + gy;
                 if py >= height as usize {
@@ -275,8 +279,12 @@ fn normalize_rgba(raw: &[u8], ct: png::ColorType) -> Option<Vec<u8>> {
     }
 }
 
-/// 解码 png 并缩放到给定尺寸（尺寸由调用方先用 `fit_image_size` 算好），居中放进带内边距的气泡像素缓冲；背景用与文字气泡相同的半透明白
-pub fn render_bubble_image_pixels(png_bytes: &[u8], target: (u32, u32)) -> Option<Vec<u8>> {
+/// 解码 png 并缩放到给定尺寸（尺寸由调用方先用 `fit_image_size` 算好），居中放进带 `pad` 像素内边距的气泡像素缓冲；背景用与文字气泡相同的半透明白
+pub fn render_bubble_image_pixels(
+    png_bytes: &[u8],
+    target: (u32, u32),
+    pad: u32,
+) -> Option<Vec<u8>> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
     // 展开调色板和透明通道，16-bit 降到 8-bit，让输出统一是 RGBA
     decoder.set_transformations(
@@ -288,7 +296,6 @@ pub fn render_bubble_image_pixels(png_bytes: &[u8], target: (u32, u32)) -> Optio
     let rgba = normalize_rgba(&raw, frame.color_type)?;
     let scaled = scale_bilinear(&rgba, frame.width, frame.height, target.0, target.1);
 
-    let pad = BUBBLE_PADDING as u32;
     let (w, h) = (target.0 + pad * 2, target.1 + pad * 2);
     let mut pixels = vec![0u8; (w * h * 4) as usize];
     for py in pixels.chunks_mut(4) {
@@ -402,8 +409,8 @@ mod tests {
     fn image_render_centers_image_on_background() {
         // 4×4 纯色 png 缩到 2×2：中心两行是图像，四周内边距是背景色
         let png = encode_png(4, 4, &[200u8, 30, 30, 255].repeat(4 * 4));
-        let pixels = render_bubble_image_pixels(&png, (2, 2)).expect("应能解码渲染");
         let pad = BUBBLE_PADDING as u32;
+        let pixels = render_bubble_image_pixels(&png, (2, 2), pad).expect("应能解码渲染");
         let w = 2 + pad * 2;
         assert_eq!(pixels.len(), (w * w * 4) as usize);
         assert_eq!(pixel_at(&pixels, w, pad, pad), [200, 30, 30, 255]);
@@ -426,8 +433,8 @@ mod tests {
         ];
         for (color, data, want) in cases {
             let png = encode_png_as(color, 1, 1, &data);
-            let pixels = render_bubble_image_pixels(&png, (1, 1)).expect("应能解码渲染");
             let pad = BUBBLE_PADDING as u32;
+            let pixels = render_bubble_image_pixels(&png, (1, 1), pad).expect("应能解码渲染");
             let w = 1 + pad * 2;
             assert_eq!(pixel_at(&pixels, w, pad, pad), want);
         }
@@ -435,7 +442,27 @@ mod tests {
 
     #[test]
     fn image_render_rejects_garbage_bytes() {
-        assert!(render_bubble_image_pixels(b"not a png", (2, 2)).is_none());
+        assert!(render_bubble_image_pixels(b"not a png", (2, 2), 1).is_none());
+    }
+
+    #[test]
+    fn text_and_image_scale_with_font_size_and_padding() {
+        // 2 倍缩放：宽度和内边距跟着字号翻倍，2 倍字号的光栅化直接铺满 2 倍尺寸的气泡
+        let text = "有点困了";
+        let big = BUBBLE_FONT_SIZE * 2.0;
+        let lines = crate::text::wrap_default(text, 400.0);
+        let pixels = render_bubble_pixels(text, &lines, big);
+        let (w, h) = bubble_size(lines.len(), big);
+        assert_eq!(pixels.len(), (w as u32 * h as u32 * 4) as usize);
+        let (w1, h1) = bubble_size(lines.len(), BUBBLE_FONT_SIZE);
+        assert_eq!((w, h), (w1 * 2.0, h1 * 2.0));
+
+        let png = encode_png(4, 4, &[200u8, 30, 30, 255].repeat(16));
+        let scaled = render_bubble_image_pixels(&png, (2, 2), BUBBLE_PADDING as u32 * 2)
+            .expect("应能解码渲染");
+        let base =
+            render_bubble_image_pixels(&png, (1, 1), BUBBLE_PADDING as u32).expect("应能解码渲染");
+        assert_eq!(scaled.len(), base.len() * 4);
     }
 
     #[test]
