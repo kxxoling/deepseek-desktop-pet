@@ -1469,6 +1469,10 @@ fn main() {
 
     let proxy = event_loop.create_proxy();
 
+    // Linux 上托盘与右键菜单由 GTK 承载，必须在构建菜单之前初始化
+    #[cfg(all(unix, not(target_os = "macos")))]
+    gtk::init().expect("GTK 初始化失败");
+
     autostart::cleanup_stale();
     let autostart_on = autostart::is_enabled();
     let settings = SettingsSnapshot::from_config();
