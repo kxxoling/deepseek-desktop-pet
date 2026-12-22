@@ -7,6 +7,10 @@ pub const BUBBLE_DURATION_SECS: f64 = 5.0;
 pub const BUBBLE_MAX_WIDTH: f64 = 280.0;
 /// 气泡内边距（逻辑像素）
 pub const BUBBLE_PADDING: f64 = 12.0;
+/// 气泡圆角半径（逻辑像素），随字号等比放大
+pub const BUBBLE_CORNER_RADIUS: f64 = 10.0;
+/// 气泡背景的不透明度（0 到 255）
+pub const BUBBLE_BG_ALPHA: u8 = 220;
 /// 文字气泡的基准字号（逻辑像素）。高 DPI 下按窗口缩放系数放大字号、按物理像素光栅化，宽度和内边距随字号等比放大
 pub const BUBBLE_FONT_SIZE: f64 = 16.0;
 /// 每页最多显示的行数（超出分页）
@@ -148,36 +152,74 @@ pub fn bubble_position(
     (x.max(0.0), y.max(0.0))
 }
 
-/// 计算气泡窗口的尺寸：根据行数和字号。字号相对基准放大多少倍，宽度和内边距也放大多少倍
-pub fn bubble_size(line_count: usize, font_size: f64) -> (f64, f64) {
-    let em = font_size / BUBBLE_FONT_SIZE;
-    let line_height = font_size * 1.3;
-    (
-        BUBBLE_MAX_WIDTH * em,
-        line_count as f64 * line_height + BUBBLE_PADDING * em * 2.0,
-    )
+/// 一页里最长的一行光栅化后的宽度（像素）
+pub fn text_line_width(text: &str, lines: &[crate::text::LineSpan], font_size: f64) -> u32 {
+    lines
+        .iter()
+        .filter_map(|line| {
+            crate::text::rasterize_line(&text[line.start..line.end], font_size as f32)
+        })
+        .map(|(_, w, _)| w)
+        .max()
+        .unwrap_or(0)
 }
 
-/// 生成气泡的完整像素缓冲：背景半透明白色，文字深灰色。字号相对基准放大多少倍，宽度和内边距也放大多少倍
+/// 计算气泡的尺寸：宽度贴合这一页最长的一行，到达最大宽度后不再变宽。
+/// 字号相对基准放大多少倍，最大宽度和内边距也放大多少倍
+pub fn bubble_size(line_count: usize, line_width: u32, font_size: f64) -> (f64, f64) {
+    let em = font_size / BUBBLE_FONT_SIZE;
+    let width = (f64::from(line_width) + BUBBLE_PADDING * em * 2.0).min(BUBBLE_MAX_WIDTH * em);
+    (width, bubble_height(line_count, font_size))
+}
+
+/// 气泡的高度：行高之和加上下内边距
+pub fn bubble_height(line_count: usize, font_size: f64) -> f64 {
+    let em = font_size / BUBBLE_FONT_SIZE;
+    line_count as f64 * font_size * 1.3 + BUBBLE_PADDING * em * 2.0
+}
+
+/// 给一块 RGBA 缓冲铺上带圆角的半透明白色背景
+fn fill_background(pixels: &mut [u8], width: u32, height: u32, radius: f64) {
+    let (chunks, _) = pixels.as_chunks_mut::<4>();
+    for (i, px) in chunks.iter_mut().enumerate() {
+        let coverage = corner_coverage(i as u32 % width, i as u32 / width, width, height, radius);
+        px[0] = 255;
+        px[1] = 255;
+        px[2] = 255;
+        px[3] = (f64::from(BUBBLE_BG_ALPHA) * coverage).round() as u8;
+    }
+}
+
+/// 圆角矩形在像素 `(x, y)` 处的覆盖率（0 到 1），只看四角，四条直边上的像素全覆盖
+fn corner_coverage(x: u32, y: u32, width: u32, height: u32, radius: f64) -> f64 {
+    let (cx, cy) = (f64::from(x) + 0.5, f64::from(y) + 0.5);
+    let (w, h) = (f64::from(width), f64::from(height));
+    // 像素中心朝最近的那个角、超出直边范围的横纵距离；有一边还落在直边范围内时整个像素都在圆角矩形里
+    let dx = radius - cx.min(w - cx);
+    let dy = radius - cy.min(h - cy);
+    if dx <= 0.0 || dy <= 0.0 {
+        return 1.0;
+    }
+    let dist = (dx * dx + dy * dy).sqrt() - radius;
+    (0.5 - dist).clamp(0.0, 1.0)
+}
+
+/// 生成一页文字气泡的像素缓冲：背景是带圆角的半透明白色，文字深灰色、叠在背景上。字号相对基准放大多少倍，
+/// 内边距和圆角也放大多少倍；`width` 由调用方用 `bubble_size` 算好，各页取同一个宽度，翻页时窗口不跳动
 pub fn render_bubble_pixels(
     text: &str,
     lines: &[crate::text::LineSpan],
     font_size: f64,
+    width: u32,
 ) -> Vec<u8> {
     let em = font_size / BUBBLE_FONT_SIZE;
     let line_height = (font_size as f32 * 1.3).ceil() as u32;
-    let width = (BUBBLE_MAX_WIDTH * em) as u32;
     let height = (lines.len() as f64 * font_size * 1.3 + BUBBLE_PADDING * em * 2.0) as u32;
+    let radius = BUBBLE_CORNER_RADIUS * em;
 
     let mut pixels = vec![0u8; (width * height * 4) as usize];
-    // 背景半透明白色
-    for px in pixels.chunks_mut(4) {
-        px[0] = 255;
-        px[1] = 255;
-        px[2] = 255;
-        px[3] = 220;
-    }
-    // 把每一行的文字画上去
+    fill_background(&mut pixels, width, height, radius);
+    // 把每一行的文字叠上去：颜色按覆盖率在白底与文字色之间过渡，不透明度随之提高
     for (i, line) in lines.iter().enumerate() {
         let line_text = &text[line.start..line.end];
         if let Some((glyphs, gw, gh)) = crate::text::rasterize_line(line_text, font_size as f32) {
@@ -197,10 +239,16 @@ pub fn render_bubble_pixels(
                     let alpha = glyphs[src + 3];
                     if alpha > 0 {
                         let dst = (py * width as usize + px) * 4;
-                        pixels[dst] = glyphs[src];
-                        pixels[dst + 1] = glyphs[src + 1];
-                        pixels[dst + 2] = glyphs[src + 2];
-                        pixels[dst + 3] = alpha;
+                        let bg_alpha = u16::from(pixels[dst + 3]);
+                        for c in 0..3 {
+                            let bg = u16::from(pixels[dst + c]);
+                            pixels[dst + c] = ((bg * (255 - u16::from(alpha))
+                                + u16::from(glyphs[src + c]) * u16::from(alpha))
+                                / 255) as u8;
+                        }
+                        pixels[dst + 3] = ((bg_alpha * (255 - u16::from(alpha))
+                            + 255 * u16::from(alpha))
+                            / 255) as u8;
                     }
                 }
             }
@@ -298,12 +346,12 @@ pub fn render_bubble_image_pixels(
 
     let (w, h) = (target.0 + pad * 2, target.1 + pad * 2);
     let mut pixels = vec![0u8; (w * h * 4) as usize];
-    for py in pixels.chunks_mut(4) {
-        py[0] = 255;
-        py[1] = 255;
-        py[2] = 255;
-        py[3] = 220;
-    }
+    fill_background(
+        &mut pixels,
+        w,
+        h,
+        f64::from(pad) * BUBBLE_CORNER_RADIUS / BUBBLE_PADDING,
+    );
     let off = (pad * w + pad) as usize * 4;
     for y in 0..target.1 as usize {
         let src_row = y * target.0 as usize * 4;
@@ -380,7 +428,7 @@ mod tests {
         encode_png_as(png::ColorType::Rgba, width, height, rgba)
     }
 
-    fn pixel_at(pixels: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+    pub(super) fn pixel_at(pixels: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
         let i = (y * w + x) as usize * 4;
         [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
     }
@@ -414,7 +462,9 @@ mod tests {
         let w = 2 + pad * 2;
         assert_eq!(pixels.len(), (w * w * 4) as usize);
         assert_eq!(pixel_at(&pixels, w, pad, pad), [200, 30, 30, 255]);
-        assert_eq!(pixel_at(&pixels, w, 0, 0), [255, 255, 255, 220]);
+        // 直边中点是背景色，四角是圆角、完全透明
+        assert_eq!(pixel_at(&pixels, w, w / 2, 0), [255, 255, 255, 220]);
+        assert_eq!(pixel_at(&pixels, w, 0, 0), [255, 255, 255, 0]);
         // 图像 alpha 原样保留（无黑底）
         assert_eq!(pixel_at(&pixels, w, pad, pad)[3], 255);
     }
@@ -451,10 +501,14 @@ mod tests {
         let text = "有点困了";
         let big = BUBBLE_FONT_SIZE * 2.0;
         let lines = crate::text::wrap_default(text, 400.0);
-        let pixels = render_bubble_pixels(text, &lines, big);
-        let (w, h) = bubble_size(lines.len(), big);
+        let (w, h) = bubble_size(lines.len(), text_line_width(text, &lines, big), big);
+        let pixels = render_bubble_pixels(text, &lines, big, w as u32);
         assert_eq!(pixels.len(), (w as u32 * h as u32 * 4) as usize);
-        let (w1, h1) = bubble_size(lines.len(), BUBBLE_FONT_SIZE);
+        let (w1, h1) = bubble_size(
+            lines.len(),
+            text_line_width(text, &lines, BUBBLE_FONT_SIZE),
+            BUBBLE_FONT_SIZE,
+        );
         assert_eq!((w, h), (w1 * 2.0, h1 * 2.0));
 
         let png = encode_png(4, 4, &[200u8, 30, 30, 255].repeat(16));
@@ -551,10 +605,13 @@ mod tests {
     }
 
     #[test]
-    fn bubble_size_scales_with_lines() {
-        let (w, h) = bubble_size(1, 16.0);
-        assert_eq!(w, BUBBLE_MAX_WIDTH);
+    fn bubble_size_fits_line_and_caps_at_max_width() {
+        let (w, h) = bubble_size(1, 100, BUBBLE_FONT_SIZE);
+        // 宽度是最长的一行加上左右内边距
+        assert_eq!(w, 100.0 + BUBBLE_PADDING * 2.0);
         assert!((h - (16.0 * 1.3 + 24.0)).abs() < 0.01);
+        // 行宽超过最大宽度后不再变宽
+        assert_eq!(bubble_size(1, 1000, BUBBLE_FONT_SIZE).0, BUBBLE_MAX_WIDTH);
     }
 
     #[test]
@@ -581,14 +638,14 @@ mod tests {
             [BUBBLE_LINES_PER_PAGE, 2]
         );
 
-        let width = BUBBLE_MAX_WIDTH as u32;
         let tallest = pages
             .iter()
-            .map(|page| bubble_size(page.len(), font_size).1 as u32)
+            .map(|page| bubble_height(page.len(), font_size) as u32)
             .max()
             .unwrap();
+        let width = BUBBLE_MAX_WIDTH as u32;
         for page in &pages {
-            let pixels = render_bubble_pixels(&text, page, font_size);
+            let pixels = render_bubble_pixels(&text, page, font_size, width);
             let padded = pad_to_height(&pixels, width, tallest);
             // 补齐后每一页都是最高那一页的尺寸；原有的像素原样保留，补出来的行是透明的
             assert_eq!(padded.len(), (width * tallest * 4) as usize);
@@ -601,19 +658,54 @@ mod tests {
 fn render_bubble_pixels_has_background_and_correct_size() {
     let text = "你好";
     let lines = crate::text::wrap_default(text, 200.0);
-    let pixels = render_bubble_pixels(text, &lines, 16.0);
-    let height = (lines.len() as f64 * 16.0 * 1.3 + BUBBLE_PADDING * 2.0) as usize;
-    assert_eq!(pixels.len(), BUBBLE_MAX_WIDTH as usize * height * 4);
-    // 左上角背景像素是半透明白色
-    assert_eq!(&pixels[0..4], &[255, 255, 255, 220]);
+    let (w, h) = bubble_size(lines.len(), text_line_width(text, &lines, 16.0), 16.0);
+    let pixels = render_bubble_pixels(text, &lines, 16.0, w as u32);
+    assert_eq!(pixels.len(), (w as u32 * h as u32 * 4) as usize);
+    // 上边中点是背景色，左上角是圆角、完全透明
+    assert_eq!(
+        tests::pixel_at(&pixels, w as u32, w as u32 / 2, 0),
+        [255, 255, 255, 220]
+    );
+    assert_eq!(tests::pixel_at(&pixels, w as u32, 0, 0), [255, 255, 255, 0]);
 }
 
 #[test]
 fn render_bubble_pixels_contains_text_pixels() {
     let text = "Hi";
     let lines = crate::text::wrap_default(text, 200.0);
-    let pixels = render_bubble_pixels(text, &lines, 16.0);
+    let (w, _) = bubble_size(lines.len(), text_line_width(text, &lines, 16.0), 16.0);
+    let pixels = render_bubble_pixels(text, &lines, 16.0, w as u32);
     // 至少有一个非背景像素（文字笔画）
     let has_text = pixels.chunks(4).any(|px| px[3] != 220 || px[0] < 255);
     assert!(has_text, "像素里应该有文字，不全是背景色");
+}
+
+#[test]
+fn text_is_blended_onto_background() {
+    // 文字叠在背景上：笔画处比背景更不透明，颜色是白底与文字色的混合而不是直接替换
+    let text = "字";
+    let lines = crate::text::wrap_default(text, 200.0);
+    let (w, _) = bubble_size(lines.len(), text_line_width(text, &lines, 16.0), 16.0);
+    let pixels = render_bubble_pixels(text, &lines, 16.0, w as u32);
+    // 覆盖率最高的笔画像素：颜色在白底与文字色之间偏向文字色，不透明度高于背景
+    let darkest = pixels.chunks(4).max_by_key(|px| px[3]).unwrap();
+    assert!(darkest[0] < 128 && darkest[3] > 220, "{darkest:?}");
+}
+
+#[test]
+fn corner_coverage_rounds_corners_only() {
+    let (w, h) = (100, 40);
+    // 四条直边上的像素全覆盖
+    assert_eq!(corner_coverage(50, 0, w, h, 10.0), 1.0);
+    assert_eq!(corner_coverage(0, 20, w, h, 10.0), 1.0);
+    assert_eq!(corner_coverage(50, 39, w, h, 10.0), 1.0);
+    // 角落最外面的像素在圆角之外，覆盖率是 0
+    assert_eq!(corner_coverage(0, 0, w, h, 10.0), 0.0);
+    assert_eq!(corner_coverage(99, 39, w, h, 10.0), 0.0);
+    // 圆弧经过的像素覆盖率介于 0 和 1 之间，抗锯齿的过渡带来自这里
+    let partial = (0..w)
+        .flat_map(|x| (0..h).map(move |y| corner_coverage(x, y, w, h, 10.0)))
+        .filter(|c| *c > 0.0 && *c < 1.0)
+        .count();
+    assert!(partial > 0, "应有部分覆盖的像素");
 }

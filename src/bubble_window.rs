@@ -9,9 +9,9 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::{Window, WindowId, WindowLevel};
 
 use crate::bubble::{
-    BUBBLE_DURATION_SECS, BUBBLE_FONT_SIZE, BUBBLE_MAX_WIDTH, BUBBLE_PADDING, bubble_position,
-    bubble_size, fit_image_size, pad_to_height, paginate, render_bubble_image_pixels,
-    render_bubble_pixels,
+    BUBBLE_DURATION_SECS, BUBBLE_FONT_SIZE, BUBBLE_MAX_WIDTH, BUBBLE_PADDING, bubble_height,
+    bubble_position, bubble_size, fit_image_size, pad_to_height, paginate,
+    render_bubble_image_pixels, render_bubble_pixels, text_line_width,
 };
 use crate::render::{Gpu, PetSurface};
 
@@ -53,12 +53,28 @@ impl BubbleWindow {
         let font_size = BUBBLE_FONT_SIZE * ui_scale;
         let wrap_width = (BUBBLE_MAX_WIDTH - BUBBLE_PADDING * 2.0) * ui_scale;
         let lines = crate::text::wrap_default(text, wrap_width as f32);
-        let pages: Vec<(Vec<u8>, u32, u32)> = paginate(&lines)
+        let pages: Vec<Vec<crate::text::LineSpan>> = paginate(&lines);
+        // 各页宽度统一取最长的一页，翻页时窗口不跳动
+        let width = pages
+            .iter()
+            .map(|page| {
+                bubble_size(
+                    page.len(),
+                    text_line_width(text, page, font_size),
+                    font_size,
+                )
+                .0
+            })
+            .fold(0.0, f64::max) as u32;
+        let pages: Vec<(Vec<u8>, u32, u32)> = pages
             .into_iter()
             .map(|page| {
-                let pixels = render_bubble_pixels(text, &page, font_size);
-                let (w, h) = bubble_size(page.len(), font_size);
-                (pixels, w as u32, h as u32)
+                let h = bubble_height(page.len(), font_size) as u32;
+                (
+                    render_bubble_pixels(text, &page, font_size, width),
+                    width,
+                    h,
+                )
             })
             .collect();
         Self::from_pages(
@@ -141,7 +157,6 @@ impl BubbleWindow {
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_active(false);
-
         let window = Arc::new(event_loop.create_window(attrs).unwrap());
         #[cfg(not(target_os = "windows"))]
         let surface = gpu
