@@ -613,6 +613,8 @@ impl PetSurface {
         );
         drop(data);
         target.buffer.unmap();
+        // winit 改窗口层级或显隐时会冲掉 WS_EX_LAYERED，提交前补回来
+        crate::platform::windows_layered::make_layered(hwnd);
         if !ok || !bmp.present(hwnd, alpha) {
             log::error!("UpdateLayeredWindow 提交失败");
         }
