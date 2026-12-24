@@ -271,9 +271,9 @@ pub fn rasterize_line(text: &str, font_size: f32) -> Option<(Vec<u8>, u32, u32)>
             continue; // 空格等零宽字符没有位图
         }
         for (dy, row) in bitmap.chunks(metrics.width).enumerate() {
-            // ymin 是字形底部到基线的偏移
+            // ymin 是位图最下边相对基线的偏移（基线以下为负），位图行从上往下排，所以顶行在基线之上 ymin 加上高度处
             let py =
-                (baseline as i32 + metrics.ymin + dy as i32 - metrics.height as i32).max(0) as u32;
+                (baseline as i32 - metrics.ymin - metrics.height as i32 + dy as i32).max(0) as u32;
             if py >= height {
                 continue;
             }
@@ -332,6 +332,33 @@ mod raster_tests {
         assert_eq!(char_width('你', 20.0), 20.0);
         // ASCII 半宽
         assert_eq!(char_width('x', 20.0), 10.0);
+    }
+
+    /// 单独光栅化一个字符，返回有像素的最低一行（行号越大越靠下）；字体不可用时返回 None
+    fn lowest_ink_row(ch: char) -> Option<u32> {
+        get_font()?;
+        let (pixels, w, h) = rasterize_line(&ch.to_string(), 16.0)?;
+        (0..h).rev().find(|&y| {
+            pixels[(y * w * 4) as usize..((y + 1) * w * 4) as usize]
+                .chunks(4)
+                .any(|px| px[3] > 0)
+        })
+    }
+
+    #[test]
+    fn glyphs_share_the_baseline() {
+        // 落在基线上的字形底边对齐，不论各自的位图多高；圆形字母和问号比基线多出一像素，这是字体本身的 overshoot
+        let base = lowest_ink_row('H').expect("字体应可用");
+        for ch in ['o', '?', 'n'] {
+            let bottom = i32::try_from(lowest_ink_row(ch).unwrap()).unwrap();
+            assert!(
+                (0..=1).contains(&(bottom - i32::try_from(base).unwrap())),
+                "{ch}"
+            );
+        }
+        // 有下伸部分的字形明显低于基线，连字符悬在基线上方
+        assert!(lowest_ink_row('p').unwrap() > base + 2);
+        assert!(lowest_ink_row('-').unwrap() + 3 <= base);
     }
 
     #[test]
