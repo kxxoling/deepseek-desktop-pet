@@ -157,6 +157,12 @@ impl BubbleWindow {
             .with_resizable(false)
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_active(false);
+        // Windows 上气泡窗口也会在任务栏占一格
+        #[cfg(target_os = "windows")]
+        let attrs = {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs.with_skip_taskbar(true)
+        };
         let window = Arc::new(event_loop.create_window(attrs).unwrap());
         #[cfg(not(target_os = "windows"))]
         let surface = gpu

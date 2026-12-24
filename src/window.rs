@@ -133,6 +133,12 @@ impl PetWindow {
             .with_window_level(WindowLevel::AlwaysOnTop)
             .with_resizable(false)
             .with_active(false);
+        // Windows 上每个窗口默认都在任务栏占一格，多开几只就排一长串
+        #[cfg(target_os = "windows")]
+        let attrs = {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            attrs.with_skip_taskbar(true)
+        };
         let window: Arc<Window> = Arc::new(event_loop.create_window(attrs)?);
         // Windows：物理尺寸取整到帧尺寸整数倍（非整数 DPI 下 nearest 采样不均匀会发糊）
         #[cfg(target_os = "windows")]
