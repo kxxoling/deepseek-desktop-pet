@@ -360,6 +360,138 @@ pub fn any_app_fullscreen() -> bool {
     }
 }
 
+/// 截取屏幕上的一块，返回 PNG。坐标是物理像素的全局坐标，`scale` 是这块屏幕的缩放系数。
+/// 系统不允许截屏（比如 macOS 没授权「屏幕录制」）、平台不支持或截图失败时返回 `None`
+#[allow(clippy::too_many_lines)] // 三个平台各写一段，放在一个函数里对照着看最清楚
+pub fn capture_screen(x: i32, y: i32, width: u32, height: u32, scale: f64) -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    {
+        // 系统自带的截屏工具，-R 按逻辑坐标（点）指定区域
+        let to_points = |v: i32| i32::try_from((f64::from(v) / scale).round() as i64).unwrap_or(0);
+        let (w, h) = (
+            u32::try_from((f64::from(width) / scale).round() as u64)
+                .unwrap_or(1)
+                .max(1),
+            u32::try_from((f64::from(height) / scale).round() as u64)
+                .unwrap_or(1)
+                .max(1),
+        );
+        let path = std::env::temp_dir().join(format!("ds-pet-screen-{}.png", std::process::id()));
+        let status = std::process::Command::new("screencapture")
+            .args([
+                "-x",
+                "-t",
+                "png",
+                "-R",
+                &format!("{},{},{w},{h}", to_points(x), to_points(y)),
+            ])
+            .arg(&path)
+            .status()
+            .ok()?;
+        let bytes = (status.success())
+            .then(|| std::fs::read(&path).ok())
+            .flatten();
+        let _ = std::fs::remove_file(&path);
+        bytes
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleBitmap,
+            CreateCompatibleDC, DIB_RGB_COLORS, GetDIBits, SRCCOPY, SelectObject,
+        };
+        use windows::Win32::Graphics::Gdi::{GetWindowDC, ReleaseDC};
+        use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+        let _ = scale; // Windows 的坐标本来就是物理像素
+        unsafe {
+            // 桌面窗口的设备上下文覆盖全部显示器，别的屏幕上的区域也能截到
+            let desktop: HWND = GetDesktopWindow();
+            let (hdc, mem) = (GetWindowDC(Some(desktop)), CreateCompatibleDC(None));
+            let bitmap = CreateCompatibleBitmap(hdc, width as i32, height as i32);
+            let previous = SelectObject(mem, bitmap.into());
+            let copied = BitBlt(
+                mem,
+                0,
+                0,
+                width as i32,
+                height as i32,
+                Some(hdc),
+                x,
+                y,
+                SRCCOPY,
+            )
+            .is_ok();
+            let mut info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+            let read = GetDIBits(
+                mem,
+                bitmap,
+                0,
+                height,
+                Some(pixels.as_mut_ptr().cast()),
+                std::ptr::from_mut(&mut info),
+                DIB_RGB_COLORS,
+            );
+            SelectObject(mem, previous);
+            let _ = windows::Win32::Graphics::Gdi::DeleteObject(bitmap.into());
+            let _ = windows::Win32::Graphics::Gdi::DeleteDC(mem);
+            ReleaseDC(Some(desktop), hdc);
+            if !copied || read != height as i32 {
+                return None;
+            }
+            // 位图里是 BGRA，最末一字节没有意义
+            let (pxs, _) = pixels.as_chunks_mut::<4>();
+            for px in pxs {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+            crate::screen::encode_png(&pixels, width, height)
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = scale;
+        // 没有统一的截屏接口：Wayland 上用 grim，X11 上用 ImageMagick 的 import，都没有就截不了
+        let path = std::env::temp_dir().join(format!("ds-pet-screen-{}.png", std::process::id()));
+        let geometry = format!("{x},{y} {width}x{height}");
+        let crop = format!("{width}x{height}+{x}+{y}");
+        let output = path.to_string_lossy().into_owned();
+        let attempts: [&[&str]; 2] = [
+            &["grim", "-g", &geometry, &output],
+            &[
+                "import",
+                "-window",
+                "root",
+                "-crop",
+                &crop,
+                &format!("png:{output}"),
+            ],
+        ];
+        let bytes = attempts.iter().find_map(|args| {
+            std::process::Command::new(args[0])
+                .args(&args[1..])
+                .status()
+                .ok()
+                .filter(|s| s.success())
+                .and_then(|_| std::fs::read(&path).ok())
+        });
+        let _ = std::fs::remove_file(&path);
+        bytes
+    }
+}
+
 /// 用系统默认程序打开一个网址或文件
 pub fn open_url(target: &str) {
     #[cfg(target_os = "macos")]

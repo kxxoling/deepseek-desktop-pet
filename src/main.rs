@@ -31,6 +31,7 @@ mod platform;
 mod positions;
 mod render;
 mod schedule;
+mod screen;
 mod secrets;
 mod selftalk;
 mod text;
@@ -79,6 +80,11 @@ pub enum UserEvent {
         pet_id: WindowId,
         line: String,
         path: std::path::PathBuf,
+    },
+    /// 一次看屏幕的结果；`Err` 带失败原因。`manual` 为真是用户点了菜单
+    ScreenLooked {
+        manual: bool,
+        result: Result<String, String>,
     },
     /// 吃掉的文件讲解出来了；`Err` 带失败原因
     FileExplained {
@@ -177,6 +183,8 @@ struct App {
     chat: Option<crate::chat_window::ChatWindow>,
     /// 最近一次发出去的对话请求的编号，用来丢弃迟到的回复片段
     chat_request: u64,
+    /// 上次主动看屏幕的时刻；config `screen_watch_minutes` 大于 0 才会再去看
+    screen_watch_at: Option<Instant>,
     /// 上次自动查余额的时刻；启动后第一轮主循环就查
     balance_check_at: Option<Instant>,
     last_pos_check: Instant,
@@ -222,6 +230,8 @@ const MENU_WEATHER: &str = "app.weather";
 const MENU_BALANCE: &str = "app.balance";
 /// AI 对话菜单项
 const MENU_CHAT: &str = "app.chat";
+/// 看看屏幕菜单项
+const MENU_LOOK: &str = "app.look";
 /// 设置菜单项 ID 前缀。开关项在它后面只接设置名；其余设置项接「设置名.值」，值是整数，免得 ID 里出现小数点
 const MENU_SET_PREFIX: &str = "app.set.";
 /// 隐藏/显示桌宠菜单项
@@ -303,6 +313,7 @@ fn base_context_defs(autostart_on: bool, settings: &SettingsSnapshot) -> Vec<Men
         item(MENU_WEATHER, "今天天气"),
         item(MENU_BALANCE, "查询余额"),
         item(MENU_CHAT, "AI 对话"),
+        item(MENU_LOOK, "看看屏幕"),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
         settings_submenu(settings),
         item(MENU_EXIT, "退出"),
@@ -596,6 +607,7 @@ fn tray_menu_defs(
         item(MENU_WEATHER, "今天天气"),
         item(MENU_BALANCE, "查询余额"),
         item(MENU_CHAT, "AI 对话"),
+        item(MENU_LOOK, "看看屏幕"),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
         settings_submenu(settings),
         item(MENU_EXIT, "退出"),
@@ -1201,6 +1213,7 @@ impl App {
             MENU_WEATHER => self.fetch_weather(true),
             MENU_BALANCE => self.fetch_balance(true),
             MENU_CHAT => self.toggle_chat(event_loop),
+            MENU_LOOK => self.look_at_screen(true),
             _ if let Some(rest) = id.strip_prefix(MENU_SET_PREFIX) => {
                 self.apply_setting(rest);
             }
@@ -1316,6 +1329,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::FileExplained { file_name, result } => {
                 self.show_file_explanation(event_loop, &file_name, result);
+            }
+            UserEvent::ScreenLooked { manual, result } => {
+                self.on_screen_looked(event_loop, manual, result);
             }
             UserEvent::KeysLoaded { deepseek, ai } => self.on_keys_loaded(deepseek, ai),
             UserEvent::ChatDelta { request, text } => self.on_chat_delta(request, &text),
@@ -1504,6 +1520,7 @@ impl ApplicationHandler<UserEvent> for App {
 
         self.auto_check_update(now);
         self.auto_refresh_balance(now);
+        self.auto_watch_screen(now);
 
         // 隐藏时不播动画、不算物理，只保留菜单能点
         let mut deadline = now + POLL_TICK;
@@ -1547,6 +1564,144 @@ impl App {
                 log::info!("宠物窗口不在置顶层，已重新置顶");
             }
         }
+    }
+
+    /// 把宠物所在的那块屏幕截下来交给能看图的模型。`manual` 为真是用户点了菜单，回答放进对话窗口；
+    /// 否则是按间隔主动去看，回答用气泡说出来
+    fn look_at_screen(&mut self, manual: bool) {
+        let Some(key) = self.ai_key.clone() else {
+            if manual {
+                log::info!("没有设置 AI 对话用的 API Key，看不了屏幕");
+                self.notify(
+                    "还没有设置 AI 对话用的 API Key：把它写进配置文件的 ai_api_key，重启后生效。"
+                        .to_string(),
+                );
+            }
+            return;
+        };
+        // 右键菜单落在哪只宠物身上就看它所在的屏幕，没有目标时看第一只的
+        let target = self
+            .menu_target
+            .filter(|id| self.pets.iter().any(|p| p.id() == *id))
+            .or_else(|| self.pets.first().map(window::PetWindow::id));
+        let Some(monitor) = self
+            .pets
+            .iter()
+            .find(|p| Some(p.id()) == target)
+            .and_then(|pet| pet.window.current_monitor())
+        else {
+            if manual {
+                log::info!("没有宠物在场上，不知道该看哪块屏幕");
+            }
+            return;
+        };
+        let (position, size, scale) = (monitor.position(), monitor.size(), monitor.scale_factor());
+        let model = config::get_str(screen::VISION_MODEL_CONFIG)
+            .filter(|m| !m.trim().is_empty())
+            .or_else(|| config::get_str(chat::MODEL_CONFIG))
+            .unwrap_or_else(|| chat::DEFAULT_MODEL.to_string());
+        let system_prompt = config::get_str(chat::SYSTEM_PROMPT_CONFIG)
+            .unwrap_or_else(|| chat::DEFAULT_SYSTEM_PROMPT.to_string());
+        let endpoint = chat::endpoint(
+            &config::get_str(chat::BASE_URL_CONFIG)
+                .unwrap_or_else(|| chat::DEFAULT_BASE_URL.to_string()),
+        );
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = (|| {
+                // 截屏要等一拍：菜单收起之后屏幕上才没有它
+                if manual {
+                    std::thread::sleep(std::time::Duration::from_millis(350));
+                }
+                let captured = platform::capture_screen(
+                    position.x,
+                    position.y,
+                    size.width,
+                    size.height,
+                    scale,
+                )
+                .ok_or_else(|| {
+                    "截不了屏：系统没有给「屏幕录制」权限，或者这个平台还不支持".to_string()
+                })?;
+                let png = screen::prepare(&captured, screen::MAX_WIDTH)
+                    .ok_or_else(|| "截图处理失败".to_string())?;
+                let prompt = if manual {
+                    screen::LOOK_PROMPT
+                } else {
+                    screen::WATCH_PROMPT
+                };
+                let body = screen::request_body(&model, &system_prompt, prompt, &png);
+                screen::ask(&endpoint, &key, &body).map_err(|e| e.to_string())
+            })();
+            let _ = proxy.send_event(UserEvent::ScreenLooked { manual, result });
+        });
+    }
+
+    /// 看屏幕的结果：用户点的就把这一问一答放进对话窗口，主动去看的用气泡说一句；失败只在用户点了菜单时提示
+    fn on_screen_looked(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        manual: bool,
+        result: Result<String, String>,
+    ) {
+        let text = match result {
+            Ok(text) => text,
+            Err(e) => {
+                log::warn!("看屏幕失败：{e}");
+                if manual {
+                    self.notify(format!("看不了屏幕：{e}"));
+                }
+                return;
+            }
+        };
+        if manual {
+            self.show_in_chat(event_loop, "看看屏幕上在做什么？".to_string(), text);
+        } else if let Some(pet) = self.pets.first().map(window::PetWindow::id) {
+            log::info!("主动看屏幕：{text}");
+            crate::tts::speak(&text);
+            self.show_bubble(
+                pet,
+                crate::bubble::BubbleContent {
+                    media: crate::bubble::BubbleMedia::Text(text),
+                    duration_secs: 0.0,
+                    priority: crate::bubble::Priority::Normal,
+                },
+            );
+        }
+    }
+
+    /// 每隔 config `screen_watch_minutes` 分钟主动看一眼屏幕；设成 0 或没设就不看，启动后先等满一个间隔
+    fn auto_watch_screen(&mut self, now: Instant) {
+        let minutes = config::get_i64(screen::WATCH_MINUTES_CONFIG).unwrap_or(0);
+        let due = self.screen_watch_at.is_none_or(|last| {
+            now.duration_since(last).as_secs() >= u64::try_from(minutes).unwrap_or(0) * 60
+        });
+        if self.screen_watch_at.is_none() {
+            self.screen_watch_at = Some(now);
+        } else if minutes > 0 && self.ai_key.is_some() && due && !self.pets.is_empty() {
+            self.screen_watch_at = Some(now);
+            self.look_at_screen(false);
+        }
+    }
+
+    /// 把一问一答放进对话窗口：没开着就开一个，之后可以接着追问
+    fn show_in_chat(&mut self, event_loop: &ActiveEventLoop, question: String, answer: String) {
+        if self.chat.is_none() {
+            // 换了窗口之后，旧请求迟到的回复片段不能再往新窗口里接
+            self.chat_request += 1;
+            self.chat = Some(crate::chat_window::ChatWindow::new(event_loop, &self.gpu));
+        }
+        let chat = self.chat.as_mut().expect("对话窗口刚建好或本来就在");
+        chat.chat.turns.push(chat::Turn {
+            role: chat::Role::User,
+            content: question,
+        });
+        chat.chat.turns.push(chat::Turn {
+            role: chat::Role::Assistant,
+            content: answer,
+        });
+        chat.chat.status = chat::Status::Idle;
+        chat.redraw();
     }
 
     /// 吃掉的文件是文本、开关开着、又设了对话用的 key 时，在后台让 AI 讲讲它写了什么
@@ -1603,22 +1758,7 @@ impl App {
                 return;
             }
         };
-        if self.chat.is_none() {
-            // 换了窗口之后，旧请求迟到的回复片段不能再往新窗口里接
-            self.chat_request += 1;
-            self.chat = Some(crate::chat_window::ChatWindow::new(event_loop, &self.gpu));
-        }
-        let chat = self.chat.as_mut().expect("对话窗口刚建好或本来就在");
-        chat.chat.turns.push(chat::Turn {
-            role: chat::Role::User,
-            content: format!("「{file_name}」讲了什么？"),
-        });
-        chat.chat.turns.push(chat::Turn {
-            role: chat::Role::Assistant,
-            content: text,
-        });
-        chat.chat.status = chat::Status::Idle;
-        chat.redraw();
+        self.show_in_chat(event_loop, format!("「{file_name}」讲了什么？"), text);
     }
 
     /// 钥匙串里的两个 key 读回来了，记下备用
@@ -2315,6 +2455,7 @@ fn main() {
         ai_key: None,
         chat: None,
         chat_request: 0,
+        screen_watch_at: None,
         balance_check_at: None,
         update_in_flight: false,
         weather_timer: schedule::Timer::new(
@@ -2388,9 +2529,9 @@ mod tests {
         let tray_defs = tray_menu_defs(false, &[], "shenshen", &snap());
         let mut tray = Vec::new();
         collect_ids(&tray_defs, &mut tray);
-        // 顶层：右键十三项、托盘十项（都含新增、自启、检查更新、天气、余额、对话与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 4 + AI 1）
-        assert_eq!(ctx.len(), 62);
-        assert_eq!(tray.len(), 59);
+        // 顶层：右键十四项、托盘十一项（都含新增、自启、检查更新、天气、余额、对话、看屏幕与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 4 + AI 1）
+        assert_eq!(ctx.len(), 63);
+        assert_eq!(tray.len(), 60);
         assert!(ctx.contains(&MENU_CLOSE));
         assert!(!tray.contains(&MENU_CLOSE));
         for id in [MENU_NEW, MENU_LOGS, MENU_EXIT] {
@@ -2493,22 +2634,22 @@ mod tests {
 
     #[test]
     fn character_submenu_only_with_multiple() {
-        // 单角色不出现子菜单，结构不变（右键 13 项、托盘 10 项，都含自启、检查更新、天气、余额、对话与设置）
+        // 单角色不出现子菜单，结构不变（右键 14 项、托盘 11 项，都含自启、检查更新、天气、余额、对话、看屏幕与设置）
         let one = [char_entry("shenshen", "shenshen")];
         assert_eq!(
             context_menu_defs(&[], false, &one, "shenshen", &snap()).len(),
-            13
+            14
         );
-        assert_eq!(tray_menu_defs(false, &one, "shenshen", &snap()).len(), 10);
+        assert_eq!(tray_menu_defs(false, &one, "shenshen", &snap()).len(), 11);
         // 双角色：在「退出」前插入「角色」子菜单，当前角色的一项带「✓」前缀
         let two = [
             char_entry("shenshen", "申申"),
             char_entry("test", "测试角色"),
         ];
         let defs = context_menu_defs(&[], false, &two, "test", &snap());
-        // 顺序：新增/隐藏/关闭/黄金回旋/每日一签/日志/检查更新/今天天气/查询余额/AI 对话/自启/设置/角色/退出
-        let MenuItemDef::Submenu { label, children } = &defs[12] else {
-            panic!("第十三项应为角色子菜单");
+        // 顺序：新增/隐藏/关闭/黄金回旋/每日一签/日志/检查更新/今天天气/查询余额/AI 对话/看看屏幕/自启/设置/角色/退出
+        let MenuItemDef::Submenu { label, children } = &defs[13] else {
+            panic!("第十四项应为角色子菜单");
         };
         assert_eq!(label, "角色");
         assert_eq!(children.len(), 2);
@@ -2521,7 +2662,7 @@ mod tests {
             unreachable!();
         };
         assert_eq!(label, "✓ 测试角色");
-        assert_eq!(defs.len(), 14);
+        assert_eq!(defs.len(), 15);
     }
 
     #[test]
@@ -2600,7 +2741,7 @@ mod tests {
     fn anim_submenu_appends_and_prefixes() {
         let defs = context_menu_defs(&["balance".to_string()], false, &[], "shenshen", &snap());
         // 基础八项之上插入「动画」子菜单
-        assert_eq!(defs.len(), 14);
+        assert_eq!(defs.len(), 15);
         let MenuItemDef::Submenu { label, children } = &defs[2] else {
             panic!("第三项应为动画子菜单");
         };
@@ -2613,7 +2754,7 @@ mod tests {
         // 没有子分类时不追加
         assert_eq!(
             context_menu_defs(&[], false, &[], "shenshen", &snap()).len(),
-            13
+            14
         );
     }
 
