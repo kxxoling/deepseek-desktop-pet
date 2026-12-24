@@ -11,6 +11,7 @@ mod anim;
 mod assets;
 mod audio;
 mod autostart;
+mod balance;
 mod bubble;
 mod bubble_window;
 mod character;
@@ -27,6 +28,7 @@ mod platform;
 mod positions;
 mod render;
 mod schedule;
+mod secrets;
 mod selftalk;
 mod text;
 mod todo;
@@ -75,6 +77,14 @@ pub enum UserEvent {
         line: String,
     },
     ExitApp,
+    /// 启动时从系统钥匙串读到了 API Key（没设过是 `None`）。读钥匙串可能要等用户在系统弹窗里点允许，所以放在后台线程做
+    KeyLoaded(Option<String>),
+    /// 一次余额查询有了结果；`manual` 为真表示是用户点了菜单触发的
+    BalanceChecked {
+        manual: bool,
+        /// `Ok(None)` 表示接口说账户不可用
+        result: Result<Option<f64>, String>,
+    },
     /// 一次天气查询有了结果；`manual` 为真表示是用户点了菜单触发的
     WeatherChecked {
         manual: bool,
@@ -137,6 +147,10 @@ struct App {
     last_update_check: Option<Instant>,
     /// 是否有一次更新检查还在后台进行
     update_in_flight: bool,
+    /// `DeepSeek` 的 API Key，来自系统钥匙串；没设过、或还没读回来时是 `None`
+    api_key: Option<String>,
+    /// 上次自动查余额的时刻；启动后第一轮主循环就查
+    balance_check_at: Option<Instant>,
     last_pos_check: Instant,
     // muda::Menu 非 Send/Sync，用 Rc 即可（仅主线程使用）
     ctx_menu: std::rc::Rc<muda::Menu>,
@@ -174,6 +188,8 @@ const MENU_DIVINATION: &str = "app.divination";
 const MENU_UPDATE: &str = "app.update";
 /// 今天天气菜单项
 const MENU_WEATHER: &str = "app.weather";
+/// 查询余额菜单项
+const MENU_BALANCE: &str = "app.balance";
 /// 设置菜单项 ID 前缀。开关项在它后面只接设置名；其余设置项接「设置名.值」，值是整数，免得 ID 里出现小数点
 const MENU_SET_PREFIX: &str = "app.set.";
 /// 隐藏/显示桌宠菜单项
@@ -253,6 +269,7 @@ fn base_context_defs(autostart_on: bool, settings: &SettingsSnapshot) -> Vec<Men
         item(MENU_LOGS, "打开日志文件夹"),
         item(MENU_UPDATE, "检查更新"),
         item(MENU_WEATHER, "今天天气"),
+        item(MENU_BALANCE, "查询余额"),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
         settings_submenu(settings),
         item(MENU_EXIT, "退出"),
@@ -534,6 +551,7 @@ fn tray_menu_defs(
         item(MENU_LOGS, "打开日志文件夹"),
         item(MENU_UPDATE, "检查更新"),
         item(MENU_WEATHER, "今天天气"),
+        item(MENU_BALANCE, "查询余额"),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
         settings_submenu(settings),
         item(MENU_EXIT, "退出"),
@@ -1133,6 +1151,7 @@ impl App {
             MENU_DIVINATION => self.report_daily_lot(),
             MENU_UPDATE => self.check_for_update(true),
             MENU_WEATHER => self.fetch_weather(true),
+            MENU_BALANCE => self.fetch_balance(true),
             _ if let Some(rest) = id.strip_prefix(MENU_SET_PREFIX) => {
                 self.apply_setting(rest);
             }
@@ -1241,6 +1260,18 @@ impl ApplicationHandler<UserEvent> for App {
                     },
                 );
             }
+            UserEvent::KeyLoaded(key) => {
+                log::info!(
+                    "{}",
+                    if key.is_some() {
+                        "已从钥匙串读到 DeepSeek 的 API Key"
+                    } else {
+                        "没有设置 DeepSeek 的 API Key"
+                    }
+                );
+                self.api_key = key;
+            }
+            UserEvent::BalanceChecked { manual, result } => self.on_balance_checked(manual, result),
             UserEvent::WeatherChecked { manual, result } => self.on_weather_checked(manual, result),
             UserEvent::UpdateChecked { manual, result } => self.on_update_checked(manual, result),
             UserEvent::ExitApp => {
@@ -1408,6 +1439,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.fire_reminders();
 
         self.auto_check_update(now);
+        self.auto_refresh_balance(now);
 
         // 隐藏时不播动画、不算物理，只保留菜单能点
         let mut deadline = now + POLL_TICK;
@@ -1449,6 +1481,75 @@ impl App {
                 log::info!("宠物窗口不在置顶层，已重新置顶");
             }
         }
+    }
+
+    /// 在后台查一次 `DeepSeek` 余额；没设 key 时只在手动查的时候说明怎么设
+    fn fetch_balance(&mut self, manual: bool) {
+        let Some(key) = self.api_key.clone() else {
+            if manual {
+                log::info!("没有设置 DeepSeek 的 API Key");
+                self.notify("还没有设置 DeepSeek 的 API Key：把它写进配置文件的 deepseek_api_key，重启后生效。".to_string());
+            }
+            return;
+        };
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = balance::fetch_from(balance::BALANCE_API, &key).map_err(|e| e.to_string());
+            let _ = proxy.send_event(UserEvent::BalanceChecked { manual, result });
+        });
+    }
+
+    /// 启动后查一次余额，之后按 config `balance_refresh_minutes` 的间隔自动查，设成 0 就不自动查
+    fn auto_refresh_balance(&mut self, now: Instant) {
+        let minutes =
+            config::get_i64("balance_refresh_minutes").unwrap_or(balance::DEFAULT_REFRESH_MINUTES);
+        let due = self.balance_check_at.is_none_or(|last| {
+            now.duration_since(last).as_secs() >= u64::try_from(minutes).unwrap_or(0) * 60
+        });
+        if minutes > 0 && self.api_key.is_some() && due {
+            self.balance_check_at = Some(now);
+            self.fetch_balance(false);
+        }
+    }
+
+    /// 余额查询的结果：气泡报金额，并按余额播一段对应的动画；查不到只在手动查时提示
+    fn on_balance_checked(&mut self, manual: bool, result: Result<Option<f64>, String>) {
+        let balance = match result {
+            Ok(Some(balance)) => balance,
+            Ok(None) => {
+                log::info!("DeepSeek 账户不可用");
+                if manual {
+                    self.notify("DeepSeek 账户当前不可用，查不到余额。".to_string());
+                }
+                return;
+            }
+            Err(e) => {
+                log::warn!("余额查询失败：{e}");
+                if manual {
+                    self.notify(format!("余额查询失败：{e}"));
+                }
+                return;
+            }
+        };
+        log::info!("{}", balance::line(balance));
+        let clip = balance::clip_for(balance);
+        let speaker = self
+            .menu_target
+            .filter(|id| self.pets.iter().any(|p| p.id() == *id))
+            .or_else(|| self.pets.first().map(window::PetWindow::id));
+        let Some(pet) = self.pets.iter_mut().find(|p| Some(p.id()) == speaker) else {
+            return;
+        };
+        let speaker = pet.id();
+        pet.trigger_clip(clip);
+        self.show_bubble(
+            speaker,
+            crate::bubble::BubbleContent {
+                media: crate::bubble::BubbleMedia::Text(balance::line(balance)),
+                duration_secs: balance::BALANCE_SECS,
+                priority: crate::bubble::Priority::Normal,
+            },
+        );
     }
 
     /// 在后台查一次天气：位置用 config 里写死的，没写就按 IP 定位
@@ -1873,6 +1974,15 @@ fn main() {
 
     let proxy = event_loop.create_proxy();
 
+    // 读系统钥匙串、把配置里明文写着的 API Key 搬进去：可能弹出系统的授权框，放到后台线程，不挡界面
+    {
+        let proxy = proxy.clone();
+        std::thread::spawn(move || {
+            let key = secrets::key_for_this_run(config::get_str(secrets::CONFIG_KEY));
+            let _ = proxy.send_event(UserEvent::KeyLoaded(key));
+        });
+    }
+
     // Linux 上托盘与右键菜单由 GTK 承载，必须在构建菜单之前初始化
     #[cfg(all(unix, not(target_os = "macos")))]
     gtk::init().expect("GTK 初始化失败");
@@ -1944,6 +2054,8 @@ fn main() {
         ),
         custom_festivals: festival::custom_from_value(config::get("custom_festivals").as_ref()),
         last_update_check: None,
+        api_key: None,
+        balance_check_at: None,
         update_in_flight: false,
         weather_timer: schedule::Timer::new(
             jiff::tz::TimeZone::system(),
@@ -2016,9 +2128,9 @@ mod tests {
         let tray_defs = tray_menu_defs(false, &[], "shenshen", &snap());
         let mut tray = Vec::new();
         collect_ids(&tray_defs, &mut tray);
-        // 顶层：右键十一项、托盘八项（都含新增、自启、检查更新、天气与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 4）
-        assert_eq!(ctx.len(), 59);
-        assert_eq!(tray.len(), 56);
+        // 顶层：右键十二项、托盘九项（都含新增、自启、检查更新、天气、余额与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 4）
+        assert_eq!(ctx.len(), 60);
+        assert_eq!(tray.len(), 57);
         assert!(ctx.contains(&MENU_CLOSE));
         assert!(!tray.contains(&MENU_CLOSE));
         for id in [MENU_NEW, MENU_LOGS, MENU_EXIT] {
@@ -2120,22 +2232,22 @@ mod tests {
 
     #[test]
     fn character_submenu_only_with_multiple() {
-        // 单角色不出现子菜单，结构不变（右键 11 项、托盘 8 项，都含自启、检查更新、天气与设置）
+        // 单角色不出现子菜单，结构不变（右键 12 项、托盘 9 项，都含自启、检查更新、天气、余额与设置）
         let one = [char_entry("shenshen", "shenshen")];
         assert_eq!(
             context_menu_defs(&[], false, &one, "shenshen", &snap()).len(),
-            11
+            12
         );
-        assert_eq!(tray_menu_defs(false, &one, "shenshen", &snap()).len(), 8);
+        assert_eq!(tray_menu_defs(false, &one, "shenshen", &snap()).len(), 9);
         // 双角色：在「退出」前插入「角色」子菜单，当前角色的一项带「✓」前缀
         let two = [
             char_entry("shenshen", "申申"),
             char_entry("test", "测试角色"),
         ];
         let defs = context_menu_defs(&[], false, &two, "test", &snap());
-        // 顺序：新增/隐藏/关闭/黄金回旋/每日一签/日志/检查更新/今天天气/自启/设置/角色/退出
-        let MenuItemDef::Submenu { label, children } = &defs[10] else {
-            panic!("第十一项应为角色子菜单");
+        // 顺序：新增/隐藏/关闭/黄金回旋/每日一签/日志/检查更新/今天天气/查询余额/自启/设置/角色/退出
+        let MenuItemDef::Submenu { label, children } = &defs[11] else {
+            panic!("第十二项应为角色子菜单");
         };
         assert_eq!(label, "角色");
         assert_eq!(children.len(), 2);
@@ -2148,7 +2260,7 @@ mod tests {
             unreachable!();
         };
         assert_eq!(label, "✓ 测试角色");
-        assert_eq!(defs.len(), 12);
+        assert_eq!(defs.len(), 13);
     }
 
     #[test]
@@ -2227,7 +2339,7 @@ mod tests {
     fn anim_submenu_appends_and_prefixes() {
         let defs = context_menu_defs(&["balance".to_string()], false, &[], "shenshen", &snap());
         // 基础八项之上插入「动画」子菜单
-        assert_eq!(defs.len(), 12);
+        assert_eq!(defs.len(), 13);
         let MenuItemDef::Submenu { label, children } = &defs[2] else {
             panic!("第三项应为动画子菜单");
         };
@@ -2240,7 +2352,7 @@ mod tests {
         // 没有子分类时不追加
         assert_eq!(
             context_menu_defs(&[], false, &[], "shenshen", &snap()).len(),
-            11
+            12
         );
     }
 

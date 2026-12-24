@@ -35,6 +35,8 @@ zstd = "0.14"
 jiff = "1.1"
 # 联网功能的 HTTP 客户端。默认特性自带 TLS（rustls），三平台都不需要系统 OpenSSL
 ureq = "3.6"
+# API Key 存进系统钥匙串：macOS 钥匙串、Windows 凭据管理器、Linux 的 Secret Service（纯 Rust 的 zbus，不需要系统的 D-BUS 开发库）
+keyring = { version = "3", default-features = false, features = ["apple-native", "windows-native", "sync-secret-service"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSEvent", "NSResponder", "NSApplication", "NSView", "NSMenu", "NSColor"] }
