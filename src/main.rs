@@ -25,6 +25,7 @@ mod render;
 mod schedule;
 mod selftalk;
 mod text;
+mod todo;
 mod topmost;
 mod tray;
 mod tts;
@@ -104,6 +105,10 @@ struct App {
     pending_restore: Vec<PendingRestore>,
     /// 上次写入存档的序列化结果；内容没变就不重写
     last_saved_positions: String,
+    /// 配置里的待办，到点的那些会被提醒
+    todos: Vec<todo::Todo>,
+    /// 定时功能上一次检查的时刻；为 `None` 表示启动后还没检查过，第一次检查只记时刻不触发
+    last_tick: Option<jiff::ZonedDateTime>,
     last_pos_check: Instant,
     // muda::Menu 非 Send/Sync，用 Rc 即可（仅主线程使用）
     ctx_menu: std::rc::Rc<muda::Menu>,
@@ -234,6 +239,7 @@ struct SettingsSnapshot {
     image_chance_level: usize,
     image_scale_level: usize,
     throw_level: usize,
+    todo_on: bool,
 }
 
 impl SettingsSnapshot {
@@ -269,6 +275,7 @@ impl SettingsSnapshot {
                 &physics::THROW_LEVELS.map(|(_, v)| v),
                 config::get_f64("throw_strength").unwrap_or(1.0),
             ),
+            todo_on: config::get_bool("todo_reminders").unwrap_or(true),
         }
     }
 }
@@ -441,6 +448,14 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
                             .collect(),
                     },
                 ],
+            },
+            MenuItemDef::Submenu {
+                label: "提醒".to_string(),
+                children: vec![check(
+                    &format!("{MENU_SET_PREFIX}todorem"),
+                    "待办提醒",
+                    snap.todo_on,
+                )],
             },
         ],
     }
@@ -931,6 +946,10 @@ impl App {
                 let on = !config::get_bool("tts_enabled").unwrap_or(false);
                 config::set("tts_enabled", on);
             }
+            "todorem" => {
+                let on = !config::get_bool("todo_reminders").unwrap_or(true);
+                config::set("todo_reminders", on);
+            }
             "vol" => {
                 let Some(v) = percent else { return };
                 let pct = (v * 100.0).round() as i64;
@@ -1307,6 +1326,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
 
         self.enforce_topmost(now);
+        self.fire_reminders();
 
         // 隐藏时不播动画、不算物理，只保留菜单能点
         let mut deadline = now + POLL_TICK;
@@ -1347,6 +1367,46 @@ impl App {
                 pet.render();
                 log::info!("宠物窗口不在置顶层，已重新置顶");
             }
+        }
+    }
+
+    /// 定时功能的统一检查：以上一次检查到这次检查之间到期的为准，错过的不补发。第一次检查只记时刻
+    fn fire_reminders(&mut self) {
+        let now = jiff::ZonedDateTime::now();
+        let last = self.last_tick.replace(now.clone());
+        self.remind_todos(last.as_ref(), &now);
+    }
+
+    /// 到点的待办逐条提醒（气泡 + 朗读）并从配置里移除；提醒关着、没有待办或没有宠物可以说话时不动待办。
+    /// `last` 为 `None` 表示这是启动后的第一次检查，此时什么都不触发
+    fn remind_todos(&mut self, last: Option<&jiff::ZonedDateTime>, now: &jiff::ZonedDateTime) {
+        let Some(last) = last else {
+            return;
+        };
+        if self.todos.is_empty() || !config::get_bool("todo_reminders").unwrap_or(true) {
+            return;
+        }
+        let Some(speaker) = self.pets.first().map(window::PetWindow::id) else {
+            return;
+        };
+        let due = todo::take_due(&mut self.todos, last, now);
+        if due.is_empty() {
+            return;
+        }
+        config::set("todos", todo::to_value(&self.todos));
+        for text in due {
+            let line = todo::reminder_line(&text);
+            log::info!("待办提醒：{text}");
+            // 朗读与否跟随「朗读台词」开关，未开时只出气泡
+            crate::tts::speak(&line);
+            self.show_bubble(
+                speaker,
+                crate::bubble::BubbleContent {
+                    media: crate::bubble::BubbleMedia::Text(line),
+                    duration_secs: todo::REMINDER_SECS,
+                    priority: crate::bubble::Priority::High,
+                },
+            );
         }
     }
 
@@ -1555,6 +1615,8 @@ fn main() {
             .into(),
         pending_restore: Vec::new(),
         last_saved_positions: String::new(),
+        todos: todo::todos_from_value(config::get("todos").as_ref()),
+        last_tick: None,
         last_pos_check: Instant::now(),
         ctx_menu,
         tray,
@@ -1613,9 +1675,9 @@ mod tests {
         let tray_defs = tray_menu_defs(false, &[], "shenshen", &snap());
         let mut tray = Vec::new();
         collect_ids(&tray_defs, &mut tray);
-        // 顶层：右键八项、托盘六项（都含新增、显隐、自启与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 45 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6）
-        assert_eq!(ctx.len(), 52);
-        assert_eq!(tray.len(), 50);
+        // 顶层：右键八项、托盘六项（都含新增、显隐、自启与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 1）
+        assert_eq!(ctx.len(), 53);
+        assert_eq!(tray.len(), 51);
         assert!(ctx.contains(&MENU_CLOSE));
         assert!(!tray.contains(&MENU_CLOSE));
         for id in [MENU_NEW, MENU_LOGS, MENU_EXIT] {
@@ -1701,6 +1763,7 @@ mod tests {
             image_chance_level: 1,
             image_scale_level: 1,
             throw_level: 1,
+            todo_on: true,
         }
     }
 
