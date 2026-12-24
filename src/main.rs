@@ -19,6 +19,7 @@ mod chat;
 mod chat_window;
 mod chime;
 mod config;
+mod custom_menu;
 mod divination;
 mod explain;
 mod festival;
@@ -239,6 +240,8 @@ const MENU_CHAT: &str = "app.chat";
 const MENU_SCREEN_PREFIX: &str = "app.screen.";
 /// 设置菜单项 ID 前缀。开关项在它后面只接设置名；其余设置项接「设置名.值」，值是整数，免得 ID 里出现小数点
 const MENU_SET_PREFIX: &str = "app.set.";
+/// 自定义的命令：后面跟它在 config 列表里的下标
+const MENU_COMMAND_PREFIX: &str = "app.cmd.";
 /// 宠物身上右键菜单的「设置」：只改被右键的那一只
 const MENU_PET_SET_PREFIX: &str = "pet.set.";
 /// 隐藏/显示桌宠菜单项
@@ -309,7 +312,7 @@ fn context_menu_defs(
 }
 
 fn base_context_defs(autostart_on: bool, settings: &SettingsSnapshot) -> Vec<MenuItemDef> {
-    vec![
+    let mut defs = vec![
         item(MENU_NEW, "新增一只"),
         item(MENU_HIDE, "隐藏桌宠"),
         item(MENU_CLOSE, "关闭这只"),
@@ -324,7 +327,15 @@ fn base_context_defs(autostart_on: bool, settings: &SettingsSnapshot) -> Vec<Men
         check(MENU_AUTOSTART, "开机自启", autostart_on),
         settings_submenu(MENU_PET_SET_PREFIX, settings),
         item(MENU_EXIT, "退出"),
-    ]
+    ];
+    insert_custom_commands(&mut defs);
+    defs
+}
+
+/// 自定义命令列在「设置」与「退出」之间
+fn insert_custom_commands(defs: &mut Vec<MenuItemDef>) {
+    let at = defs.len().saturating_sub(1);
+    defs.splice(at..at, custom_menu::menu_items());
 }
 
 /// 设置菜单需要的配置快照（构造保持纯函数，便于单测）
@@ -618,6 +629,7 @@ fn tray_menu_defs(
         settings_submenu(MENU_SET_PREFIX, settings),
         item(MENU_EXIT, "退出"),
     ];
+    insert_custom_commands(&mut defs);
     append_character_submenu(&mut defs, chars, current);
     defs
 }
@@ -1264,6 +1276,11 @@ impl App {
             }
             _ if let Some(rest) = id.strip_prefix(MENU_PET_SET_PREFIX) => {
                 self.apply_pet_setting(rest);
+            }
+            _ if let Some(rest) = id.strip_prefix(MENU_COMMAND_PREFIX) => {
+                if let Some(command) = custom_menu::command_for(rest) {
+                    custom_menu::run(&command.command);
+                }
             }
             _ if let Some(task) = id.strip_prefix(MENU_SCREEN_PREFIX) => {
                 if let Some(task) = match task {
@@ -2692,6 +2709,17 @@ mod tests {
             std::env::remove_var("DS_PET_POS");
         }
         assert_eq!(parse_pos_env(), None);
+    }
+
+    #[test]
+    fn custom_commands_go_right_before_exit() {
+        let mut defs = vec![item("a", "甲"), item(MENU_EXIT, "退出")];
+        insert_custom_commands(&mut defs);
+        // 测试进程没有 config，没有自定义命令，结构不变；空菜单也不会插出错位
+        assert_eq!(all_ids(&defs), vec!["a", MENU_EXIT]);
+        let mut empty: Vec<MenuItemDef> = Vec::new();
+        insert_custom_commands(&mut empty);
+        assert!(empty.is_empty());
     }
 
     /// 把一份菜单定义里所有层级的 ID 与显示文字摊平
