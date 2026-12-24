@@ -18,6 +18,7 @@ mod chime;
 mod config;
 mod divination;
 mod festival;
+mod http;
 mod input;
 mod library;
 mod logging;
