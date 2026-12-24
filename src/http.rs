@@ -5,12 +5,16 @@
 // 更新检查、天气、余额等联网功能陆续接入，在此之前这里的接口还没有调用方
 #![allow(dead_code)]
 
+use std::io::BufRead;
 use std::time::Duration;
 
 use ureq::Agent;
 
 /// 一次请求的默认总时限（连接、发送、读取合计）
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+/// 流式请求没有总时限（回复可能很长），只限制建连和等第一个字节
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 请求头
 pub type Headers = [(String, String)];
@@ -29,6 +33,8 @@ pub enum Error {
     Transport(String),
     /// 服务器回了错误的状态码（4xx、5xx）
     Status(u16),
+    /// 服务器回了错误的状态码，并且把正文带回来了，供调用方从中读出原因（流式请求用）
+    Rejected { status: u16, body: String },
 }
 
 impl std::fmt::Display for Error {
@@ -36,15 +42,19 @@ impl std::fmt::Display for Error {
         match self {
             Error::Transport(msg) => write!(f, "网络请求失败：{msg}"),
             Error::Status(code) => write!(f, "服务器返回 {code}"),
+            Error::Rejected { status, .. } => write!(f, "服务器返回 {status}"),
         }
     }
 }
 
-/// 建一个不走代理的客户端：`proxy(None)` 显式关掉代理，环境变量里的 `HTTP_PROXY` 等一概不认
-fn agent(timeout: Duration) -> Agent {
+/// 建一个不走代理的客户端：`proxy(None)` 显式关掉代理，环境变量里的 `HTTP_PROXY` 等一概不认。
+/// `timeout` 是整个请求的总时限；`None` 表示不限总时长（流式请求用），只限制建连和等第一个字节
+fn agent(timeout: Option<Duration>) -> Agent {
     let config = Agent::config_builder()
         .proxy(None)
-        .timeout_global(Some(timeout))
+        .timeout_global(timeout)
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(FIRST_BYTE_TIMEOUT))
         .build();
     config.into()
 }
@@ -55,7 +65,7 @@ pub fn get_with_timeout(
     headers: &Headers,
     timeout: Duration,
 ) -> Result<Response, Error> {
-    let agent = agent(timeout);
+    let agent = agent(Some(timeout));
     let mut request = agent.get(url);
     for (name, value) in headers {
         request = request.header(name, value);
@@ -88,7 +98,7 @@ pub fn post_json_with_timeout(
     body: &str,
     timeout: Duration,
 ) -> Result<Response, Error> {
-    let agent = agent(timeout);
+    let agent = agent(Some(timeout));
     let mut request = agent.post(url);
     for (name, value) in headers {
         request = request.header(name, value);
@@ -109,6 +119,48 @@ pub fn post_json_with_timeout(
         status: response.status().as_u16(),
         body: text,
     })
+}
+
+/// 发一个带 JSON 正文的 POST，响应一到一行就交给 `on_line`（流式接口用）。
+/// 不限总时长；非 2xx 时把正文带在错误里返回
+pub fn post_json_stream(
+    url: &str,
+    headers: &Headers,
+    body: &str,
+    on_line: &mut dyn FnMut(&str),
+) -> Result<u16, Error> {
+    let agent = agent(None);
+    // 错误状态码不自动变成错误：这里要把正文带回去，让调用方从中读出原因
+    let mut request = agent.post(url).config().http_status_as_error(false).build();
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    let mut response = match request
+        .content_type("application/json")
+        .send(body.as_bytes())
+    {
+        Ok(r) => r,
+        Err(ureq::Error::StatusCode(code)) => return Err(Error::Status(code)),
+        Err(e) => return Err(Error::Transport(e.to_string())),
+    };
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        let body = response.body_mut().read_to_string().unwrap_or_default();
+        return Err(Error::Rejected { status, body });
+    }
+    let mut reader = std::io::BufReader::new(response.body_mut().as_reader());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| Error::Transport(e.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        on_line(&line);
+    }
+    Ok(status)
 }
 
 /// 把响应正文当成 JSON 解析；不是合法 JSON 时报 `Transport`，说明服务器回了意料之外的东西
@@ -276,6 +328,58 @@ mod tests {
         let err =
             post_json_with_timeout(&server.url, &[], "{}", Duration::from_secs(5)).unwrap_err();
         assert_eq!(err, Error::Status(404));
+    }
+
+    #[test]
+    fn stream_hands_over_lines_as_they_arrive() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut stream = stream;
+            let mut text = Vec::new();
+            let mut chunk = [0u8; 1024];
+            // 读完请求头和正文
+            while !text.ends_with(b"{\"a\":1}") {
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                text.extend_from_slice(&chunk[..n]);
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: one\n\n");
+            let _ = stream.flush();
+            let _ = stream.write_all(b"data: two\r\ndata: [DONE]\n\n");
+        });
+        let mut lines = Vec::new();
+        let status = post_json_stream(&url, &[], "{\"a\":1}", &mut |line| {
+            lines.push(line.to_string());
+        })
+        .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(
+            lines,
+            ["data: one\n", "\n", "data: two\r\n", "data: [DONE]\n", "\n"]
+        );
+    }
+
+    #[test]
+    fn stream_reports_error_status_with_body() {
+        let server = serve(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"error\":\"bad key\"}",
+            false,
+        );
+        let mut seen = 0;
+        let err = post_json_stream(&server.url, &[], "{}", &mut |_| seen += 1).unwrap_err();
+        assert_eq!(
+            err,
+            Error::Rejected {
+                status: 401,
+                body: "{\"error\":\"bad key\"}".to_string()
+            }
+        );
+        assert_eq!(seen, 0);
+        assert_eq!(err.to_string(), "服务器返回 401");
     }
 
     #[test]
