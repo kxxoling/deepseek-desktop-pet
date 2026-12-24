@@ -1242,12 +1242,10 @@ impl ApplicationHandler<UserEvent> for App {
         // 当前没有气泡时从队列取下一条；来源宠物已关掉的消息直接丢弃
         while self.bubble.is_none()
             && let Some((pet_id, content)) = self.bubble_queue.pop()
-            && let Some((pos, size)) = self
-                .pets
-                .iter()
-                .find(|p| p.id() == pet_id)
-                .and_then(window::PetWindow::window_position_and_size)
+            && let Some(pet) = self.pets.iter().find(|p| p.id() == pet_id)
+            && let Some((pos, size)) = pet.window_position_and_size()
         {
+            let ui_scale = pet.scale_factor();
             let window = match &content.media {
                 crate::bubble::BubbleMedia::Text(text) => {
                     Some(crate::bubble_window::BubbleWindow::new_text(
@@ -1256,6 +1254,7 @@ impl ApplicationHandler<UserEvent> for App {
                         pet_id,
                         pos,
                         size,
+                        ui_scale,
                         text,
                         content.duration_secs,
                     ))
@@ -1267,6 +1266,7 @@ impl ApplicationHandler<UserEvent> for App {
                         pet_id,
                         pos,
                         size,
+                        ui_scale,
                         png,
                         content.duration_secs,
                     )
