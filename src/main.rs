@@ -1191,13 +1191,19 @@ impl ApplicationHandler<UserEvent> for App {
                 {
                     self.menu_target = Some(window_id);
                     // 宠物是置顶层，会盖住菜单与它重叠的行并吃掉那里的点击；弹出期间临时降到普通层级，菜单关闭后恢复
-                    self.pets[pos]
-                        .window
-                        .set_window_level(winit::window::WindowLevel::Normal);
+                    platform::set_window_level(
+                        &self.pets[pos].window,
+                        winit::window::WindowLevel::Normal,
+                    );
+                    // 分层样式被冲掉的那一下，窗口上已提交的位图随之作废，而菜单弹出期间没有帧会重画；
+                    // 样式补回后立刻把当前帧重新提交一次，否则菜单开着的时候窗口是白色的
+                    #[cfg(target_os = "windows")]
+                    self.pets[pos].render();
                     platform::show_context_menu(&self.ctx_menu, &self.pets[pos].window, x, y);
-                    self.pets[pos]
-                        .window
-                        .set_window_level(winit::window::WindowLevel::AlwaysOnTop);
+                    platform::set_window_level(
+                        &self.pets[pos].window,
+                        winit::window::WindowLevel::AlwaysOnTop,
+                    );
                 }
             }
         }

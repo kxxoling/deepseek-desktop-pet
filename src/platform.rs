@@ -71,6 +71,16 @@ pub fn set_ignore_cursor_events(window: &Window, ignore: bool) -> bool {
     }
 }
 
+/// 设置窗口层级。Windows 上 winit 改层级时会冲掉 `WS_EX_LAYERED`，右键菜单弹出期间是模态的、没有帧可以补回，
+/// 菜单开着的时候窗口就已经不透明了，所以改完层级立刻补上
+pub fn set_window_level(window: &Window, level: winit::window::WindowLevel) {
+    window.set_window_level(level);
+    #[cfg(target_os = "windows")]
+    if let Some(h) = windows_layered::hwnd(window) {
+        windows_layered::make_layered(h);
+    }
+}
+
 /// 全局鼠标位置换算到窗口本地坐标（逻辑像素，左上原点）。
 /// 仅 macOS 需要（穿透切换后窗口收不到事件）；Windows ULW 命中由系统处理
 pub fn global_mouse_local(window: &Window) -> Option<(f64, f64)> {
@@ -117,10 +127,13 @@ pub mod windows_layered {
         }
     }
 
-    /// 加 `WS_EX_LAYERED` 扩展样式（窗口创建后调用一次）
+    /// 确保扩展样式里带着 `WS_EX_LAYERED`，已经有了就什么都不做。winit 改窗口层级或显隐时会用自己记录的样式整段重写扩展样式，把窗口创建后加上的这一位冲掉，透明随即失效，所以每次提交位图前都要重新确认
     pub fn make_layered(hwnd: HWND) -> bool {
         unsafe {
             let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if style & WS_EX_LAYERED.0 as isize != 0 {
+                return true;
+            }
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED.0 as isize);
             true
         }
