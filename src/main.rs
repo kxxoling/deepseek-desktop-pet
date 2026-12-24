@@ -20,6 +20,7 @@ mod chat_window;
 mod chime;
 mod config;
 mod divination;
+mod explain;
 mod festival;
 mod http;
 mod input;
@@ -77,6 +78,12 @@ pub enum UserEvent {
     PetAte {
         pet_id: WindowId,
         line: String,
+        path: std::path::PathBuf,
+    },
+    /// 吃掉的文件讲解出来了；`Err` 带失败原因
+    FileExplained {
+        file_name: String,
+        result: Result<String, String>,
     },
     ExitApp,
     /// 启动时从系统钥匙串读到了两个 API Key（没设过是 `None`）。读钥匙串可能要等用户在系统弹窗里点允许，所以放在后台线程做
@@ -323,6 +330,7 @@ struct SettingsSnapshot {
     festival_on: bool,
     chime_on: bool,
     weather_on: bool,
+    explain_on: bool,
 }
 
 impl SettingsSnapshot {
@@ -362,6 +370,7 @@ impl SettingsSnapshot {
             festival_on: config::get_bool("festival_reminders").unwrap_or(true),
             chime_on: config::get_bool(chime::ENABLED_KEY).unwrap_or(false),
             weather_on: config::get_bool("show_weather").unwrap_or(true),
+            explain_on: config::get_bool(explain::ENABLED_KEY).unwrap_or(false),
         }
     }
 }
@@ -559,6 +568,14 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
                         snap.chime_on,
                     ),
                 ],
+            },
+            MenuItemDef::Submenu {
+                label: "AI".to_string(),
+                children: vec![check(
+                    &format!("{MENU_SET_PREFIX}explain"),
+                    "吃掉文件时讲解内容",
+                    snap.explain_on,
+                )],
             },
         ],
     }
@@ -1069,6 +1086,10 @@ impl App {
                 let on = !config::get_bool("show_weather").unwrap_or(true);
                 config::set("show_weather", on);
             }
+            "explain" => {
+                let on = !config::get_bool(explain::ENABLED_KEY).unwrap_or(false);
+                config::set(explain::ENABLED_KEY, on);
+            }
             "vol" => {
                 let Some(v) = percent else { return };
                 let pct = (v * 100.0).round() as i64;
@@ -1275,7 +1296,7 @@ impl ApplicationHandler<UserEvent> for App {
                     },
                 );
             }
-            UserEvent::PetAte { pet_id, line } => {
+            UserEvent::PetAte { pet_id, line, path } => {
                 log::info!("吃掉文件：{line}");
                 // 吃东西用「吃Token」的动画
                 if let Some(clip) = crate::selftalk::matching_text_clip("吃Token")
@@ -1291,6 +1312,10 @@ impl ApplicationHandler<UserEvent> for App {
                         priority: crate::bubble::Priority::Normal,
                     },
                 );
+                self.explain_file(path);
+            }
+            UserEvent::FileExplained { file_name, result } => {
+                self.show_file_explanation(event_loop, &file_name, result);
             }
             UserEvent::KeysLoaded { deepseek, ai } => self.on_keys_loaded(deepseek, ai),
             UserEvent::ChatDelta { request, text } => self.on_chat_delta(request, &text),
@@ -1522,6 +1547,78 @@ impl App {
                 log::info!("宠物窗口不在置顶层，已重新置顶");
             }
         }
+    }
+
+    /// 吃掉的文件是文本、开关开着、又设了对话用的 key 时，在后台让 AI 讲讲它写了什么
+    fn explain_file(&mut self, path: std::path::PathBuf) {
+        if !config::get_bool(explain::ENABLED_KEY).unwrap_or(false) {
+            return;
+        }
+        let Some(key) = self.ai_key.clone() else {
+            log::info!("没有设置 AI 对话用的 API Key，吃掉的文件不讲解");
+            return;
+        };
+        let model =
+            config::get_str(chat::MODEL_CONFIG).unwrap_or_else(|| chat::DEFAULT_MODEL.to_string());
+        let system_prompt = config::get_str(chat::SYSTEM_PROMPT_CONFIG)
+            .unwrap_or_else(|| chat::DEFAULT_SYSTEM_PROMPT.to_string());
+        let endpoint = chat::endpoint(
+            &config::get_str(chat::BASE_URL_CONFIG)
+                .unwrap_or_else(|| chat::DEFAULT_BASE_URL.to_string()),
+        );
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let bytes = std::fs::read(&path).map_err(|e| format!("读不了文件：{e}"))?;
+                let text = explain::extract_text(&bytes)
+                    .ok_or_else(|| "不是能读的文本文件".to_string())?;
+                let file_name = path
+                    .file_name()
+                    .map_or_else(|| "文件".to_string(), |n| n.to_string_lossy().into_owned());
+                let prompt = explain::prompt_for(&file_name, &text);
+                let body = explain::request_body(&model, &system_prompt, &prompt);
+                explain::ask(&endpoint, &key, &body).map_err(|e| e.to_string())
+            })();
+            let _ = proxy.send_event(UserEvent::FileExplained {
+                file_name: path
+                    .file_name()
+                    .map_or_else(|| "文件".to_string(), |n| n.to_string_lossy().into_owned()),
+                result,
+            });
+        });
+    }
+
+    /// 讲解结果放进对话窗口：没开着就开一个，把这一问一答接在对话后面，之后可以接着追问
+    fn show_file_explanation(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        file_name: &str,
+        result: Result<String, String>,
+    ) {
+        let text = match result {
+            Ok(text) => text,
+            Err(e) => {
+                log::warn!("讲解文件失败：{e}");
+                self.notify(format!("「{file_name}」没讲解成：{e}"));
+                return;
+            }
+        };
+        if self.chat.is_none() {
+            // 换了窗口之后，旧请求迟到的回复片段不能再往新窗口里接
+            self.chat_request += 1;
+            self.chat = Some(crate::chat_window::ChatWindow::new(event_loop, &self.gpu));
+        }
+        let chat = self.chat.as_mut().expect("对话窗口刚建好或本来就在");
+        chat.chat.turns.push(chat::Turn {
+            role: chat::Role::User,
+            content: format!("「{file_name}」讲了什么？"),
+        });
+        chat.chat.turns.push(chat::Turn {
+            role: chat::Role::Assistant,
+            content: text,
+        });
+        chat.chat.status = chat::Status::Idle;
+        chat.redraw();
     }
 
     /// 钥匙串里的两个 key 读回来了，记下备用
@@ -2291,9 +2388,9 @@ mod tests {
         let tray_defs = tray_menu_defs(false, &[], "shenshen", &snap());
         let mut tray = Vec::new();
         collect_ids(&tray_defs, &mut tray);
-        // 顶层：右键十三项、托盘十项（都含新增、自启、检查更新、天气、余额、对话与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 4）
-        assert_eq!(ctx.len(), 61);
-        assert_eq!(tray.len(), 58);
+        // 顶层：右键十三项、托盘十项（都含新增、自启、检查更新、天气、余额、对话与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 4 + AI 1）
+        assert_eq!(ctx.len(), 62);
+        assert_eq!(tray.len(), 59);
         assert!(ctx.contains(&MENU_CLOSE));
         assert!(!tray.contains(&MENU_CLOSE));
         for id in [MENU_NEW, MENU_LOGS, MENU_EXIT] {
@@ -2383,6 +2480,7 @@ mod tests {
             festival_on: true,
             chime_on: false,
             weather_on: true,
+            explain_on: false,
         }
     }
 
