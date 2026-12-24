@@ -272,8 +272,8 @@ impl SettingsSnapshot {
     }
 }
 
-/// 不透明度档位（步进 10%）
-const OPACITY_LEVELS: [u32; 6] = [100, 90, 80, 70, 60, 50];
+/// 不透明度档位（步进 10%，下限与 `config::OPACITY_MIN` 一致）
+const OPACITY_LEVELS: [u32; 10] = [100, 90, 80, 70, 60, 50, 40, 30, 20, 10];
 /// 播放速率档位（步进 0.25）
 const SPEED_LEVELS: [u32; 5] = [100, 125, 150, 175, 200];
 /// 省电开启时的闲置秒数（关闭为 0）
@@ -1611,9 +1611,9 @@ mod tests {
         let tray_defs = tray_menu_defs(false, &[], "shenshen", &snap());
         let mut tray = Vec::new();
         collect_ids(&tray_defs, &mut tray);
-        // 顶层：右键八项、托盘五项（都含自启与设置，只有右键含回旋）；这里统计的是全部层级，「设置」子树贡献 41 项（不透明度 6 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6）
-        assert_eq!(ctx.len(), 48);
-        assert_eq!(tray.len(), 45);
+        // 顶层：右键八项、托盘五项（都含自启与设置，只有右键含回旋）；这里统计的是全部层级，「设置」子树贡献 45 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6）
+        assert_eq!(ctx.len(), 52);
+        assert_eq!(tray.len(), 49);
         assert!(ctx.contains(&MENU_CLOSE));
         assert!(!tray.contains(&MENU_CLOSE));
         for id in [MENU_NEW, MENU_LOGS, MENU_EXIT] {
