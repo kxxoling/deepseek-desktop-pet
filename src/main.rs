@@ -14,6 +14,7 @@ mod autostart;
 mod bubble;
 mod bubble_window;
 mod character;
+mod chime;
 mod config;
 mod festival;
 mod input;
@@ -114,6 +115,8 @@ struct App {
     festival_timer: schedule::Timer,
     /// config `custom_festivals` 里的自定义节日
     custom_festivals: Vec<festival::Festival>,
+    /// 整点报时的计时器
+    chime_timer: schedule::Timer,
     last_pos_check: Instant,
     // muda::Menu 非 Send/Sync，用 Rc 即可（仅主线程使用）
     ctx_menu: std::rc::Rc<muda::Menu>,
@@ -246,6 +249,7 @@ struct SettingsSnapshot {
     throw_level: usize,
     todo_on: bool,
     festival_on: bool,
+    chime_on: bool,
 }
 
 impl SettingsSnapshot {
@@ -283,6 +287,7 @@ impl SettingsSnapshot {
             ),
             todo_on: config::get_bool("todo_reminders").unwrap_or(true),
             festival_on: config::get_bool("festival_reminders").unwrap_or(true),
+            chime_on: config::get_bool(chime::ENABLED_KEY).unwrap_or(false),
         }
     }
 }
@@ -468,6 +473,11 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
                         &format!("{MENU_SET_PREFIX}festrem"),
                         "节日提醒",
                         snap.festival_on,
+                    ),
+                    check(
+                        &format!("{MENU_SET_PREFIX}chime"),
+                        "整点报时",
+                        snap.chime_on,
                     ),
                 ],
             },
@@ -968,6 +978,10 @@ impl App {
                 let on = !config::get_bool("festival_reminders").unwrap_or(true);
                 config::set("festival_reminders", on);
             }
+            "chime" => {
+                let on = !config::get_bool(chime::ENABLED_KEY).unwrap_or(false);
+                config::set(chime::ENABLED_KEY, on);
+            }
             "vol" => {
                 let Some(v) = percent else { return };
                 let pct = (v * 100.0).round() as i64;
@@ -1394,6 +1408,33 @@ impl App {
         let last = self.last_tick.replace(now.clone());
         self.remind_todos(last.as_ref(), &now);
         self.remind_festivals(last.as_ref(), &now);
+        self.chime(last.as_ref(), &now);
+    }
+
+    /// 跨过一个整点就报一次时：朗读，并在第一只宠物头上出气泡（没有宠物时只朗读）
+    fn chime(&mut self, last: Option<&jiff::ZonedDateTime>, now: &jiff::ZonedDateTime) {
+        if !self.chime_timer.due(last, now) {
+            return;
+        }
+        self.chime_timer.reschedule(now);
+        if !config::get_bool(chime::ENABLED_KEY).unwrap_or(false) {
+            return;
+        }
+        // 两次检查之间跨过的那个整点一定落在现在这个钟点里
+        let hour = chime::hour_of(now);
+        let line = chime::line(hour);
+        log::info!("整点报时：{line}");
+        crate::tts::speak(&line);
+        if let Some(speaker) = self.pets.first().map(window::PetWindow::id) {
+            self.show_bubble(
+                speaker,
+                crate::bubble::BubbleContent {
+                    media: crate::bubble::BubbleMedia::Text(line),
+                    duration_secs: chime::CHIME_SECS,
+                    priority: crate::bubble::Priority::High,
+                },
+            );
+        }
     }
 
     /// 到了早上的点就看今天有哪些节日，有就逐个说一句祝福；提醒关着或没有宠物可以说话时，这一轮直接跳过不补
@@ -1673,6 +1714,11 @@ fn main() {
             &jiff::ZonedDateTime::now(),
         ),
         custom_festivals: festival::custom_from_value(config::get("custom_festivals").as_ref()),
+        chime_timer: schedule::Timer::new(
+            jiff::tz::TimeZone::system(),
+            schedule::Rule::Hourly,
+            &jiff::ZonedDateTime::now(),
+        ),
         last_pos_check: Instant::now(),
         ctx_menu,
         tray,
@@ -1731,9 +1777,9 @@ mod tests {
         let tray_defs = tray_menu_defs(false, &[], "shenshen", &snap());
         let mut tray = Vec::new();
         collect_ids(&tray_defs, &mut tray);
-        // 顶层：右键八项、托盘六项（都含新增、显隐、自启与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 2）
-        assert_eq!(ctx.len(), 54);
-        assert_eq!(tray.len(), 52);
+        // 顶层：右键八项、托盘六项（都含新增、显隐、自启与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 3）
+        assert_eq!(ctx.len(), 55);
+        assert_eq!(tray.len(), 53);
         assert!(ctx.contains(&MENU_CLOSE));
         assert!(!tray.contains(&MENU_CLOSE));
         for id in [MENU_NEW, MENU_LOGS, MENU_EXIT] {
@@ -1821,6 +1867,7 @@ mod tests {
             throw_level: 1,
             todo_on: true,
             festival_on: true,
+            chime_on: false,
         }
     }
 
