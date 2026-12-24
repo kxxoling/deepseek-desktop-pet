@@ -16,6 +16,7 @@ mod bubble_window;
 mod character;
 mod chime;
 mod config;
+mod divination;
 mod festival;
 mod input;
 mod library;
@@ -148,6 +149,8 @@ const MENU_ANIM_PREFIX: &str = "app.anim.";
 const MENU_CHAR_PREFIX: &str = "app.char.";
 /// 黄金回旋菜单项
 const MENU_SPIN: &str = "app.spin";
+/// 每日一签菜单项
+const MENU_DIVINATION: &str = "app.divination";
 /// 设置菜单项 ID 前缀。开关项在它后面只接设置名；其余设置项接「设置名.值」，值是整数，免得 ID 里出现小数点
 const MENU_SET_PREFIX: &str = "app.set.";
 /// 隐藏/显示桌宠菜单项
@@ -223,6 +226,7 @@ fn base_context_defs(autostart_on: bool, settings: &SettingsSnapshot) -> Vec<Men
         item(MENU_HIDE, "隐藏桌宠"),
         item(MENU_CLOSE, "关闭这只"),
         item(MENU_SPIN, "黄金回旋"),
+        item(MENU_DIVINATION, "每日一签"),
         item(MENU_LOGS, "打开日志文件夹"),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
         settings_submenu(settings),
@@ -1088,6 +1092,7 @@ impl App {
             MENU_SPIN => {
                 let _ = self.proxy.send_event(UserEvent::SpinPet);
             }
+            MENU_DIVINATION => self.report_daily_lot(),
             _ if let Some(rest) = id.strip_prefix(MENU_SET_PREFIX) => {
                 self.apply_setting(rest);
             }
@@ -1400,6 +1405,34 @@ impl App {
                 log::info!("宠物窗口不在置顶层，已重新置顶");
             }
         }
+    }
+
+    /// 抽今天的签：右键菜单落在哪只宠物身上就由它来报，没有目标时由第一只报
+    fn report_daily_lot(&mut self) {
+        let is_alive = |id: WindowId| self.pets.iter().any(|p| p.id() == id);
+        let Some(speaker) = self
+            .menu_target
+            .filter(|id| is_alive(*id))
+            .or_else(|| self.pets.first().map(window::PetWindow::id))
+        else {
+            log::info!("没有宠物在场上，这支签抽不出来");
+            return;
+        };
+        let key = divination::day_key(&jiff::ZonedDateTime::now());
+        let Some(lot) = divination::lot_for(&key) else {
+            return;
+        };
+        let text = divination::compose(lot);
+        log::info!("每日一签：{}·{}", lot.rank, lot.title);
+        crate::tts::speak(&text);
+        self.show_bubble(
+            speaker,
+            crate::bubble::BubbleContent {
+                media: crate::bubble::BubbleMedia::Text(text),
+                duration_secs: 0.0,
+                priority: crate::bubble::Priority::High,
+            },
+        );
     }
 
     /// 定时功能的统一检查：以上一次检查到这次检查之间到期的为准，错过的不补发。第一次检查只记时刻
@@ -1777,8 +1810,8 @@ mod tests {
         let tray_defs = tray_menu_defs(false, &[], "shenshen", &snap());
         let mut tray = Vec::new();
         collect_ids(&tray_defs, &mut tray);
-        // 顶层：右键八项、托盘六项（都含新增、显隐、自启与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 3）
-        assert_eq!(ctx.len(), 55);
+        // 顶层：右键九项、托盘六项（都含新增、显隐、自启与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 3）
+        assert_eq!(ctx.len(), 56);
         assert_eq!(tray.len(), 53);
         assert!(ctx.contains(&MENU_CLOSE));
         assert!(!tray.contains(&MENU_CLOSE));
@@ -1880,11 +1913,11 @@ mod tests {
 
     #[test]
     fn character_submenu_only_with_multiple() {
-        // 单角色不出现子菜单，结构不变（右键 8 项、托盘 6 项，都含自启与设置）
+        // 单角色不出现子菜单，结构不变（右键 9 项、托盘 6 项，都含自启与设置）
         let one = [char_entry("shenshen", "shenshen")];
         assert_eq!(
             context_menu_defs(&[], false, &one, "shenshen", &snap()).len(),
-            8
+            9
         );
         assert_eq!(tray_menu_defs(false, &one, "shenshen", &snap()).len(), 6);
         // 双角色：在「退出」前插入「角色」子菜单，当前角色的一项带「✓」前缀
@@ -1893,9 +1926,9 @@ mod tests {
             char_entry("test", "测试角色"),
         ];
         let defs = context_menu_defs(&[], false, &two, "test", &snap());
-        // 顺序：新增/隐藏/关闭/黄金回旋/日志/自启/设置/角色/退出
-        let MenuItemDef::Submenu { label, children } = &defs[7] else {
-            panic!("第八项应为角色子菜单");
+        // 顺序：新增/隐藏/关闭/黄金回旋/每日一签/日志/自启/设置/角色/退出
+        let MenuItemDef::Submenu { label, children } = &defs[8] else {
+            panic!("第九项应为角色子菜单");
         };
         assert_eq!(label, "角色");
         assert_eq!(children.len(), 2);
@@ -1908,7 +1941,7 @@ mod tests {
             unreachable!();
         };
         assert_eq!(label, "✓ 测试角色");
-        assert_eq!(defs.len(), 9);
+        assert_eq!(defs.len(), 10);
     }
 
     #[test]
@@ -1987,7 +2020,7 @@ mod tests {
     fn anim_submenu_appends_and_prefixes() {
         let defs = context_menu_defs(&["balance".to_string()], false, &[], "shenshen", &snap());
         // 基础八项之上插入「动画」子菜单
-        assert_eq!(defs.len(), 9);
+        assert_eq!(defs.len(), 10);
         let MenuItemDef::Submenu { label, children } = &defs[2] else {
             panic!("第三项应为动画子菜单");
         };
@@ -2000,7 +2033,7 @@ mod tests {
         // 没有子分类时不追加
         assert_eq!(
             context_menu_defs(&[], false, &[], "shenshen", &snap()).len(),
-            8
+            9
         );
     }
 
