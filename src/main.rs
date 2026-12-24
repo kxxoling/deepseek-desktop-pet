@@ -22,6 +22,7 @@ mod physics;
 mod platform;
 mod positions;
 mod render;
+mod schedule;
 mod selftalk;
 mod text;
 mod topmost;
