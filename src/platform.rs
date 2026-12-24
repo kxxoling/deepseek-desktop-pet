@@ -360,6 +360,22 @@ pub fn any_app_fullscreen() -> bool {
     }
 }
 
+/// 用系统默认程序打开一个网址或文件
+pub fn open_url(target: &str) {
+    #[cfg(target_os = "macos")]
+    let mut cmd = std::process::Command::new("open");
+    // 不经过 cmd.exe 转发，参数不会被它重新解析
+    #[cfg(target_os = "windows")]
+    let mut cmd = std::process::Command::new("rundll32");
+    #[cfg(target_os = "windows")]
+    {
+        cmd.arg("url.dll,FileProtocolHandler");
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = std::process::Command::new("xdg-open");
+    let _ = cmd.arg(target).spawn();
+}
+
 /// 在窗口内指定位置（物理像素，左上原点）弹出右键菜单
 pub fn show_context_menu(menu: &muda::Menu, window: &Window, x: i32, y: i32) -> bool {
     #[cfg(target_os = "macos")]

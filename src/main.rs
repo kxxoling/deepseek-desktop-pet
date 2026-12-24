@@ -33,6 +33,7 @@ mod todo;
 mod topmost;
 mod tray;
 mod tts;
+mod updates;
 mod window;
 
 use std::sync::Arc;
@@ -73,6 +74,11 @@ pub enum UserEvent {
         line: String,
     },
     ExitApp,
+    /// 一次更新检查有了结果；`manual` 为真表示是用户点了菜单触发的
+    UpdateChecked {
+        manual: bool,
+        result: Result<updates::Latest, String>,
+    },
 }
 
 /// 等待目标显示器上线的恢复任务
@@ -119,6 +125,10 @@ struct App {
     custom_festivals: Vec<festival::Festival>,
     /// 整点报时的计时器
     chime_timer: schedule::Timer,
+    /// 上次自动检查更新的时刻；启动后第一轮主循环就查
+    last_update_check: Option<Instant>,
+    /// 是否有一次更新检查还在后台进行
+    update_in_flight: bool,
     last_pos_check: Instant,
     // muda::Menu 非 Send/Sync，用 Rc 即可（仅主线程使用）
     ctx_menu: std::rc::Rc<muda::Menu>,
@@ -152,6 +162,8 @@ const MENU_CHAR_PREFIX: &str = "app.char.";
 const MENU_SPIN: &str = "app.spin";
 /// 每日一签菜单项
 const MENU_DIVINATION: &str = "app.divination";
+/// 检查更新菜单项
+const MENU_UPDATE: &str = "app.update";
 /// 设置菜单项 ID 前缀。开关项在它后面只接设置名；其余设置项接「设置名.值」，值是整数，免得 ID 里出现小数点
 const MENU_SET_PREFIX: &str = "app.set.";
 /// 隐藏/显示桌宠菜单项
@@ -229,6 +241,7 @@ fn base_context_defs(autostart_on: bool, settings: &SettingsSnapshot) -> Vec<Men
         item(MENU_SPIN, "黄金回旋"),
         item(MENU_DIVINATION, "每日一签"),
         item(MENU_LOGS, "打开日志文件夹"),
+        item(MENU_UPDATE, "检查更新"),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
         settings_submenu(settings),
         item(MENU_EXIT, "退出"),
@@ -501,6 +514,7 @@ fn tray_menu_defs(
         item(MENU_NEW, "新增一只"),
         item(MENU_HIDE, "隐藏桌宠"),
         item(MENU_LOGS, "打开日志文件夹"),
+        item(MENU_UPDATE, "检查更新"),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
         settings_submenu(settings),
         item(MENU_EXIT, "退出"),
@@ -1094,6 +1108,7 @@ impl App {
                 let _ = self.proxy.send_event(UserEvent::SpinPet);
             }
             MENU_DIVINATION => self.report_daily_lot(),
+            MENU_UPDATE => self.check_for_update(true),
             _ if let Some(rest) = id.strip_prefix(MENU_SET_PREFIX) => {
                 self.apply_setting(rest);
             }
@@ -1202,6 +1217,7 @@ impl ApplicationHandler<UserEvent> for App {
                     },
                 );
             }
+            UserEvent::UpdateChecked { manual, result } => self.on_update_checked(manual, result),
             UserEvent::ExitApp => {
                 crate::tts::cleanup();
                 self.save_positions();
@@ -1366,6 +1382,8 @@ impl ApplicationHandler<UserEvent> for App {
         self.enforce_topmost(now);
         self.fire_reminders();
 
+        self.auto_check_update(now);
+
         // 隐藏时不播动画、不算物理，只保留菜单能点
         let mut deadline = now + POLL_TICK;
         if !self.pets_hidden {
@@ -1405,6 +1423,70 @@ impl App {
                 pet.render();
                 log::info!("宠物窗口不在置顶层，已重新置顶");
             }
+        }
+    }
+
+    /// 启动后查一次更新，之后按间隔自动查；上一次还没回来就不重复发。config `check_updates` 关掉就完全不查
+    fn auto_check_update(&mut self, now: Instant) {
+        let due = self
+            .last_update_check
+            .is_none_or(|last| now.duration_since(last).as_secs() >= updates::CHECK_INTERVAL_SECS);
+        if due && !self.update_in_flight && config::get_bool("check_updates").unwrap_or(true) {
+            self.last_update_check = Some(now);
+            self.check_for_update(false);
+        }
+    }
+
+    /// 在后台查一次最新版本，结果经事件循环回来后再出气泡。`manual` 为真是用户点的菜单，有新版本时会顺带打开下载页
+    fn check_for_update(&mut self, manual: bool) {
+        self.update_in_flight = true;
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = updates::fetch_from(updates::RELEASES_API).map_err(|e| e.to_string());
+            let _ = proxy.send_event(UserEvent::UpdateChecked { manual, result });
+        });
+    }
+
+    /// 更新检查的结果：有新版本就说一声，没网之类失败只在手动查时提示
+    fn on_update_checked(&mut self, manual: bool, result: Result<updates::Latest, String>) {
+        self.update_in_flight = false;
+        let speaker = self
+            .menu_target
+            .filter(|id| self.pets.iter().any(|p| p.id() == *id))
+            .or_else(|| self.pets.first().map(window::PetWindow::id));
+        let announce = |this: &mut Self, text: String, secs: f64| {
+            log::info!("更新检查：{text}");
+            if let Some(pet) = speaker {
+                this.show_bubble(
+                    pet,
+                    crate::bubble::BubbleContent {
+                        media: crate::bubble::BubbleMedia::Text(text),
+                        duration_secs: secs,
+                        priority: crate::bubble::Priority::High,
+                    },
+                );
+            }
+        };
+        let latest = match result {
+            Ok(latest) => latest,
+            Err(e) => {
+                log::warn!("更新检查失败：{e}");
+                if manual {
+                    announce(self, format!("检查更新失败：{e}"), 0.0);
+                }
+                return;
+            }
+        };
+        let dismissed = config::get_str("update_dismissed_version");
+        if updates::should_announce(&latest.tag, updates::CURRENT_VERSION, dismissed.as_deref()) {
+            announce(self, updates::notice(&latest), updates::NOTICE_SECS);
+            if manual {
+                platform::open_url(&latest.url);
+            }
+        } else if manual {
+            announce(self, updates::up_to_date(updates::CURRENT_VERSION), 0.0);
+        } else {
+            log::info!("已是最新版本 v{}", updates::CURRENT_VERSION);
         }
     }
 
@@ -1748,6 +1830,8 @@ fn main() {
             &jiff::ZonedDateTime::now(),
         ),
         custom_festivals: festival::custom_from_value(config::get("custom_festivals").as_ref()),
+        last_update_check: None,
+        update_in_flight: false,
         chime_timer: schedule::Timer::new(
             jiff::tz::TimeZone::system(),
             schedule::Rule::Hourly,
@@ -1811,9 +1895,9 @@ mod tests {
         let tray_defs = tray_menu_defs(false, &[], "shenshen", &snap());
         let mut tray = Vec::new();
         collect_ids(&tray_defs, &mut tray);
-        // 顶层：右键九项、托盘六项（都含新增、显隐、自启与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 3）
-        assert_eq!(ctx.len(), 56);
-        assert_eq!(tray.len(), 53);
+        // 顶层：右键十项、托盘七项（都含新增、自启、检查更新与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 3）
+        assert_eq!(ctx.len(), 57);
+        assert_eq!(tray.len(), 54);
         assert!(ctx.contains(&MENU_CLOSE));
         assert!(!tray.contains(&MENU_CLOSE));
         for id in [MENU_NEW, MENU_LOGS, MENU_EXIT] {
@@ -1914,22 +1998,22 @@ mod tests {
 
     #[test]
     fn character_submenu_only_with_multiple() {
-        // 单角色不出现子菜单，结构不变（右键 9 项、托盘 6 项，都含自启与设置）
+        // 单角色不出现子菜单，结构不变（右键 10 项、托盘 7 项，都含自启、检查更新与设置）
         let one = [char_entry("shenshen", "shenshen")];
         assert_eq!(
             context_menu_defs(&[], false, &one, "shenshen", &snap()).len(),
-            9
+            10
         );
-        assert_eq!(tray_menu_defs(false, &one, "shenshen", &snap()).len(), 6);
+        assert_eq!(tray_menu_defs(false, &one, "shenshen", &snap()).len(), 7);
         // 双角色：在「退出」前插入「角色」子菜单，当前角色的一项带「✓」前缀
         let two = [
             char_entry("shenshen", "申申"),
             char_entry("test", "测试角色"),
         ];
         let defs = context_menu_defs(&[], false, &two, "test", &snap());
-        // 顺序：新增/隐藏/关闭/黄金回旋/每日一签/日志/自启/设置/角色/退出
-        let MenuItemDef::Submenu { label, children } = &defs[8] else {
-            panic!("第九项应为角色子菜单");
+        // 顺序：新增/隐藏/关闭/黄金回旋/每日一签/日志/检查更新/自启/设置/角色/退出
+        let MenuItemDef::Submenu { label, children } = &defs[9] else {
+            panic!("第十项应为角色子菜单");
         };
         assert_eq!(label, "角色");
         assert_eq!(children.len(), 2);
@@ -1942,7 +2026,7 @@ mod tests {
             unreachable!();
         };
         assert_eq!(label, "✓ 测试角色");
-        assert_eq!(defs.len(), 10);
+        assert_eq!(defs.len(), 11);
     }
 
     #[test]
@@ -2021,7 +2105,7 @@ mod tests {
     fn anim_submenu_appends_and_prefixes() {
         let defs = context_menu_defs(&["balance".to_string()], false, &[], "shenshen", &snap());
         // 基础八项之上插入「动画」子菜单
-        assert_eq!(defs.len(), 10);
+        assert_eq!(defs.len(), 11);
         let MenuItemDef::Submenu { label, children } = &defs[2] else {
             panic!("第三项应为动画子菜单");
         };
@@ -2034,7 +2118,7 @@ mod tests {
         // 没有子分类时不追加
         assert_eq!(
             context_menu_defs(&[], false, &[], "shenshen", &snap()).len(),
-            9
+            10
         );
     }
 
