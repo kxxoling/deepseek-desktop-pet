@@ -30,7 +30,41 @@ cargo run --release
 `DS_PET_ASSETS`（资产目录）、`DS_PET_LOG_DIR`（日志目录）、
 `DS_PET_CONFIG`（配置文件路径）、`RUST_LOG`。
 
-## 平台支持
+## 配置
+
+配置是一个 JSON 文件，缺省项都用默认值，改完重启生效（设置菜单里能点的项改完即时生效）。
+路径：macOS `~/Library/Application Support/ds-pet/config.json`，Windows `%APPDATA%\ds-pet\config.json`，
+Linux `$XDG_CONFIG_HOME/ds-pet/config.json`。写坏的文件会被改名为 `config.json.broken` 并按默认值启动。
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `opacity` | `1.0` | 不透明度，0.1–1.0 |
+| `playback_speed` | `1.0` | 播放速率，1.0–2.0 |
+| `lock_position` | `false` | 锁定位置，不受理拖拽 |
+| `shift_drag_only` | `false` | 只有按住 Shift 才能拖动 |
+| `power_saving_idle_secs` | `0` | 闲置多少秒后停帧，0 为关闭 |
+| `throw_strength` | `1.0` | 松手甩出的力度倍率 |
+| `pet_positions` | `[]` | 每只宠物的位置存档，程序自己写 |
+| `pet_settings` | `[]` | 每只宠物各自的上面六项，顺序与 `pet_positions` 一致，程序自己写；在宠物身上右键改设置只影响那一只，托盘菜单里改的是所有宠物与新增宠物的默认值 |
+| `custom_menu_items` | `[]` | 自定义命令，每项 `{"label": "名字", "command": "命令行"}`，列在菜单的「设置」与「退出」之间；命令经系统 shell 执行（`/bin/sh -c`，Windows 为 `cmd /C`），以当前用户身份运行，最多 20 项 |
+| `todos` | `[]` | 待办，每项 `{"text": "要做的事", "at": "2026-05-01 09:00"}`；`at` 也接受 `09:00`（今天，已过则明天）与 `+90m` / `+2h` / `+3d` |
+| `todo_reminders` | `true` | 到点用气泡提醒并朗读，提醒过的待办从列表里移除 |
+| `festival_reminders` | `true` | 每天早上九点遇到节日说一句祝福 |
+| `custom_festivals` | `[]` | 自定义节日，每项一个字符串，如 `"5/20 网络情人节"` |
+| `hourly_chime` | `false` | 整点报时 |
+| `show_weather` | `true` | 每天早上八点播报天气 |
+| `weather_lat` / `weather_lon` / `weather_city` | 按 IP 定位 | 写死天气播报用的位置与城市名 |
+| `check_updates` | `true` | 启动后与之后每六小时检查新版本 |
+| `deepseek_api_key` | 空 | 余额查询用的 API Key；启动时搬进系统钥匙串并从文件里清除，之后只存钥匙串 |
+| `balance_refresh_minutes` | `30` | 自动查余额的间隔分钟数，0 为不自动查 |
+| `ai_base_url` | `https://api.deepseek.com` | 对话用的 OpenAI 兼容接口地址 |
+| `ai_model` | `deepseek-chat` | 对话模型 |
+| `ai_system_prompt` | 内置提示词 | 对话的系统提示词 |
+| `ai_api_key` | 空 | 对话用的 API Key，存法同 `deepseek_api_key` |
+| `explain_dropped_files` | `false` | 吃掉文本文件时让 AI 讲讲文件内容 |
+| `vision_model` | 同 `ai_model` | 看屏幕、识别与翻译屏幕文字用的模型，需要能看图 |
+| `screen_watch_minutes` | `0` | 每隔多少分钟主动看一眼屏幕并说一句，0 为不主动看 |
+
 
 | 平台 | 状态 |
 |---|---|
