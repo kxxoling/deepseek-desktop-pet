@@ -83,7 +83,7 @@ pub enum UserEvent {
     },
     /// 一次看屏幕的结果；`Err` 带失败原因。`manual` 为真是用户点了菜单
     ScreenLooked {
-        manual: bool,
+        task: screen::Task,
         result: Result<String, String>,
     },
     /// 吃掉的文件讲解出来了；`Err` 带失败原因
@@ -230,8 +230,8 @@ const MENU_WEATHER: &str = "app.weather";
 const MENU_BALANCE: &str = "app.balance";
 /// AI 对话菜单项
 const MENU_CHAT: &str = "app.chat";
-/// 看看屏幕菜单项
-const MENU_LOOK: &str = "app.look";
+/// 屏幕工具子菜单的菜单项 ID 前缀，后面接任务名
+const MENU_SCREEN_PREFIX: &str = "app.screen.";
 /// 设置菜单项 ID 前缀。开关项在它后面只接设置名；其余设置项接「设置名.值」，值是整数，免得 ID 里出现小数点
 const MENU_SET_PREFIX: &str = "app.set.";
 /// 隐藏/显示桌宠菜单项
@@ -313,7 +313,7 @@ fn base_context_defs(autostart_on: bool, settings: &SettingsSnapshot) -> Vec<Men
         item(MENU_WEATHER, "今天天气"),
         item(MENU_BALANCE, "查询余额"),
         item(MENU_CHAT, "AI 对话"),
-        item(MENU_LOOK, "看看屏幕"),
+        screen_tools_submenu(),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
         settings_submenu(settings),
         item(MENU_EXIT, "退出"),
@@ -592,6 +592,18 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
     }
 }
 
+/// 「屏幕工具」子菜单：对宠物所在的那块截图做几种事
+fn screen_tools_submenu() -> MenuItemDef {
+    MenuItemDef::Submenu {
+        label: "屏幕工具".to_string(),
+        children: vec![
+            item(&format!("{MENU_SCREEN_PREFIX}look"), "看看屏幕"),
+            item(&format!("{MENU_SCREEN_PREFIX}ocr"), "识别屏幕上的字"),
+            item(&format!("{MENU_SCREEN_PREFIX}translate"), "翻译屏幕上的字"),
+        ],
+    }
+}
+
 /// 托盘菜单（无「关闭这只」：托盘不指向具体窗口；显隐针对全部桌宠，所以保留）
 fn tray_menu_defs(
     autostart_on: bool,
@@ -607,7 +619,7 @@ fn tray_menu_defs(
         item(MENU_WEATHER, "今天天气"),
         item(MENU_BALANCE, "查询余额"),
         item(MENU_CHAT, "AI 对话"),
-        item(MENU_LOOK, "看看屏幕"),
+        screen_tools_submenu(),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
         settings_submenu(settings),
         item(MENU_EXIT, "退出"),
@@ -1213,9 +1225,18 @@ impl App {
             MENU_WEATHER => self.fetch_weather(true),
             MENU_BALANCE => self.fetch_balance(true),
             MENU_CHAT => self.toggle_chat(event_loop),
-            MENU_LOOK => self.look_at_screen(true),
             _ if let Some(rest) = id.strip_prefix(MENU_SET_PREFIX) => {
                 self.apply_setting(rest);
+            }
+            _ if let Some(task) = id.strip_prefix(MENU_SCREEN_PREFIX) => {
+                if let Some(task) = match task {
+                    "look" => Some(screen::Task::Look),
+                    "ocr" => Some(screen::Task::Ocr),
+                    "translate" => Some(screen::Task::Translate),
+                    _ => None,
+                } {
+                    self.look_at_screen(task);
+                }
             }
             _ if let Some(spec) = id.strip_prefix(MENU_ANIM_PREFIX) => {
                 let _ = self
@@ -1330,8 +1351,8 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::FileExplained { file_name, result } => {
                 self.show_file_explanation(event_loop, &file_name, result);
             }
-            UserEvent::ScreenLooked { manual, result } => {
-                self.on_screen_looked(event_loop, manual, result);
+            UserEvent::ScreenLooked { task, result } => {
+                self.on_screen_looked(event_loop, task, result);
             }
             UserEvent::KeysLoaded { deepseek, ai } => self.on_keys_loaded(deepseek, ai),
             UserEvent::ChatDelta { request, text } => self.on_chat_delta(request, &text),
@@ -1566,9 +1587,10 @@ impl App {
         }
     }
 
-    /// 把宠物所在的那块屏幕截下来交给能看图的模型。`manual` 为真是用户点了菜单，回答放进对话窗口；
-    /// 否则是按间隔主动去看，回答用气泡说出来
-    fn look_at_screen(&mut self, manual: bool) {
+    /// 把宠物所在的那块屏幕截下来交给能看图的模型。用户点的几种任务回答放进对话窗口；
+    /// 按间隔的主动去看回答用气泡说出来
+    fn look_at_screen(&mut self, task: screen::Task) {
+        let manual = task != screen::Task::Watch;
         let Some(key) = self.ai_key.clone() else {
             if manual {
                 log::info!("没有设置 AI 对话用的 API Key，看不了屏幕");
@@ -1625,15 +1647,10 @@ impl App {
                 })?;
                 let png = screen::prepare(&captured, screen::MAX_WIDTH)
                     .ok_or_else(|| "截图处理失败".to_string())?;
-                let prompt = if manual {
-                    screen::LOOK_PROMPT
-                } else {
-                    screen::WATCH_PROMPT
-                };
-                let body = screen::request_body(&model, &system_prompt, prompt, &png);
+                let body = screen::request_body(&model, &system_prompt, task.prompt(), &png);
                 screen::ask(&endpoint, &key, &body).map_err(|e| e.to_string())
             })();
-            let _ = proxy.send_event(UserEvent::ScreenLooked { manual, result });
+            let _ = proxy.send_event(UserEvent::ScreenLooked { task, result });
         });
     }
 
@@ -1641,9 +1658,10 @@ impl App {
     fn on_screen_looked(
         &mut self,
         event_loop: &ActiveEventLoop,
-        manual: bool,
+        task: screen::Task,
         result: Result<String, String>,
     ) {
+        let manual = task != screen::Task::Watch;
         let text = match result {
             Ok(text) => text,
             Err(e) => {
@@ -1680,7 +1698,7 @@ impl App {
             self.screen_watch_at = Some(now);
         } else if minutes > 0 && self.ai_key.is_some() && due && !self.pets.is_empty() {
             self.screen_watch_at = Some(now);
-            self.look_at_screen(false);
+            self.look_at_screen(screen::Task::Watch);
         }
     }
 
@@ -2529,9 +2547,9 @@ mod tests {
         let tray_defs = tray_menu_defs(false, &[], "shenshen", &snap());
         let mut tray = Vec::new();
         collect_ids(&tray_defs, &mut tray);
-        // 顶层：右键十四项、托盘十一项（都含新增、自启、检查更新、天气、余额、对话、看屏幕与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 4 + AI 1）
-        assert_eq!(ctx.len(), 63);
-        assert_eq!(tray.len(), 60);
+        // 顶层：右键十六项、托盘十三项（都含新增、自启、检查更新、天气、余额、对话、屏幕工具与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 4 + AI 1）
+        assert_eq!(ctx.len(), 65);
+        assert_eq!(tray.len(), 62);
         assert!(ctx.contains(&MENU_CLOSE));
         assert!(!tray.contains(&MENU_CLOSE));
         for id in [MENU_NEW, MENU_LOGS, MENU_EXIT] {
@@ -2634,7 +2652,7 @@ mod tests {
 
     #[test]
     fn character_submenu_only_with_multiple() {
-        // 单角色不出现子菜单，结构不变（右键 14 项、托盘 11 项，都含自启、检查更新、天气、余额、对话、看屏幕与设置）
+        // 单角色不出现子菜单，结构不变（右键 14 项、托盘 11 项，都含自启、检查更新、天气、余额、对话、屏幕工具与设置）
         let one = [char_entry("shenshen", "shenshen")];
         assert_eq!(
             context_menu_defs(&[], false, &one, "shenshen", &snap()).len(),
@@ -2647,7 +2665,7 @@ mod tests {
             char_entry("test", "测试角色"),
         ];
         let defs = context_menu_defs(&[], false, &two, "test", &snap());
-        // 顺序：新增/隐藏/关闭/黄金回旋/每日一签/日志/检查更新/今天天气/查询余额/AI 对话/看看屏幕/自启/设置/角色/退出
+        // 顺序：新增/隐藏/关闭/黄金回旋/每日一签/日志/检查更新/今天天气/查询余额/AI 对话/屏幕工具/自启/设置/角色/退出
         let MenuItemDef::Submenu { label, children } = &defs[13] else {
             panic!("第十四项应为角色子菜单");
         };
@@ -2740,7 +2758,7 @@ mod tests {
     #[test]
     fn anim_submenu_appends_and_prefixes() {
         let defs = context_menu_defs(&["balance".to_string()], false, &[], "shenshen", &snap());
-        // 基础八项之上插入「动画」子菜单
+        // 右键菜单的十四项之上插入「动画」子菜单
         assert_eq!(defs.len(), 15);
         let MenuItemDef::Submenu { label, children } = &defs[2] else {
             panic!("第三项应为动画子菜单");

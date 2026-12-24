@@ -7,11 +7,46 @@ use crate::http::{self, Error};
 
 /// 截图交给模型前最长的一边缩到多少像素：够看清内容，又不至于让请求太大
 pub const MAX_WIDTH: u32 = 1280;
-/// 问屏幕上有什么的指令
-pub const LOOK_PROMPT: &str = "看看这张屏幕截图，简短地说说屏幕上在做什么。";
-/// 主动去看时的指令：只要一两句话
-pub const WATCH_PROMPT: &str =
-    "看看这张屏幕截图，用一两句话说说用户现在在干什么，语气像宠物在旁边小声嘀咕。";
+/// 对截图能做的几种事，各自的指令与放进对话窗口时的提问
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Task {
+    /// 说说屏幕上在做什么
+    Look,
+    /// 按间隔主动看一眼，像宠物在旁边嘀咕
+    Watch,
+    /// 把屏幕上的字逐行转写出来
+    Ocr,
+    /// 把屏幕上的字翻译成中文
+    Translate,
+}
+
+impl Task {
+    /// 交给模型的指令
+    pub fn prompt(self) -> &'static str {
+        match self {
+            Task::Look => "看看这张屏幕截图，简短地说说屏幕上在做什么。",
+            Task::Watch => {
+                "看看这张屏幕截图，用一两句话说说用户现在在干什么，语气像宠物在旁边小声嘀咕。"
+            }
+            Task::Ocr => {
+                "把这张屏幕截图里能看清的文字逐行转写出来，保持原来的顺序和分段，只输出转写的结果，不要解释。"
+            }
+            Task::Translate => {
+                "把这张屏幕截图里的文字翻译成中文，保持原来的顺序和分行，只输出译文，不要解释。"
+            }
+        }
+    }
+
+    /// 放进对话窗口时显示的提问
+    pub fn question(self) -> &'static str {
+        match self {
+            Task::Look => "看看屏幕上在做什么？",
+            Task::Watch => "刚才在干什么？",
+            Task::Ocr => "屏幕上写了什么？",
+            Task::Translate => "把屏幕上的字翻译成中文。",
+        }
+    }
+}
 /// 能看图的模型（config `vision_model`）；没设就沿用对话用的模型
 pub const VISION_MODEL_CONFIG: &str = "vision_model";
 /// 每隔多少分钟主动看一眼屏幕（config `screen_watch_minutes`），0 或不设是不主动看
@@ -265,13 +300,13 @@ mod tests {
     #[test]
     fn request_carries_the_image_as_a_data_url() {
         let png = encode_png(&[1, 2, 3, 255], 1, 1).unwrap();
-        let body = request_body("vision", "提示词", LOOK_PROMPT, &png);
+        let body = request_body("vision", "提示词", Task::Look.prompt(), &png);
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(value["model"], serde_json::json!("vision"));
         assert_eq!(value["stream"], serde_json::json!(false));
         let content = &value["messages"][1]["content"];
         assert_eq!(content[0]["type"], serde_json::json!("text"));
-        assert_eq!(content[0]["text"], serde_json::json!(LOOK_PROMPT));
+        assert_eq!(content[0]["text"], serde_json::json!(Task::Look.prompt()));
         let url = content[1]["image_url"]["url"].as_str().unwrap();
         let encoded = url
             .strip_prefix("data:image/png;base64,")
