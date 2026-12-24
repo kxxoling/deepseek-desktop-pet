@@ -190,14 +190,24 @@ pub mod windows_layered {
             }
         }
 
-        /// 把回读的直通 alpha BGRA 预乘写入 DIB（ULW 要求 premultiplied）
-        pub fn write_premultiplied(&mut self, src: &[u8], w: u32, h: u32) -> bool {
-            if w as i32 != self.w || h as i32 != self.h || src.len() != (w * h * 4) as usize {
+        /// 把回读的直通 alpha BGRA 预乘写入 DIB（ULW 要求 premultiplied）。
+        /// `src_pitch` 是回读缓冲里每行占的字节数，行尾的对齐填充不写入 DIB
+        pub fn write_premultiplied(
+            &mut self,
+            src: &[u8],
+            w: u32,
+            h: u32,
+            src_pitch: usize,
+        ) -> bool {
+            let (w, h) = (w as usize, h as usize);
+            if w as i32 != self.w || h as i32 != self.h || src.len() < src_pitch * (h - 1) + w * 4 {
                 return false;
             }
             unsafe {
-                let dst = std::slice::from_raw_parts_mut(self.pixels, src.len());
-                dst.copy_from_slice(src);
+                let dst = std::slice::from_raw_parts_mut(self.pixels, w * h * 4);
+                for (row, src_row) in dst.chunks_exact_mut(w * 4).zip(src.chunks(src_pitch)) {
+                    row.copy_from_slice(&src_row[..w * 4]);
+                }
                 let (chunks, _) = dst.as_chunks_mut::<4>();
                 for px in chunks {
                     let a = u16::from(px[3]);

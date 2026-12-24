@@ -572,7 +572,7 @@ impl PetSurface {
                 buffer: &target.buffer,
                 layout: wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(target.width * 4),
+                    bytes_per_row: Some(target.padded_bytes_per_row),
                     rows_per_image: Some(target.height),
                 },
             },
@@ -605,7 +605,12 @@ impl PetSurface {
             target.buffer.unmap();
             return Err(SurfaceLost::Lost);
         };
-        let ok = bmp.write_premultiplied(&data, target.width, target.height);
+        let ok = bmp.write_premultiplied(
+            &data,
+            target.width,
+            target.height,
+            target.padded_bytes_per_row as usize,
+        );
         drop(data);
         target.buffer.unmap();
         if !ok || !bmp.present(hwnd, alpha) {
@@ -642,11 +647,20 @@ struct OffscreenTarget {
     buffer: wgpu::Buffer,
     width: u32,
     height: u32,
+    /// 回读缓冲里每行占的字节数，行尾带对齐填充
+    padded_bytes_per_row: u32,
+}
+
+/// 回读缓冲每行的字节数：wgpu 要求它是 `COPY_BYTES_PER_ROW_ALIGNMENT` 的倍数，不够时在行尾补齐；宠物帧宽 640 的 2560 字节本来就对齐，保持不变
+#[cfg(target_os = "windows")]
+fn readback_bytes_per_row(width: u32) -> u32 {
+    (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT
 }
 
 #[cfg(target_os = "windows")]
 impl OffscreenTarget {
     fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
+        let padded_bytes_per_row = readback_bytes_per_row(width);
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("offscreen"),
             size: wgpu::Extent3d {
@@ -664,7 +678,7 @@ impl OffscreenTarget {
         });
         let buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("readback"),
-            size: u64::from(width * height * 4),
+            size: u64::from(padded_bytes_per_row) * u64::from(height),
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -673,6 +687,7 @@ impl OffscreenTarget {
             buffer,
             width,
             height,
+            padded_bytes_per_row,
         }
     }
 }
@@ -700,6 +715,16 @@ mod squash_tests {
             let s = squash_scale(t(i));
             assert!((0.65..=1.0).contains(&s), "t={} s={}", t(i), s);
         }
+    }
+
+    /// 回读行宽按 256 字节向上取整：宠物帧宽 640 的 2560 字节已经是对齐单位的整数倍，宽度不变；气泡在 2 倍缩放下的 560 要补到 9 个对齐单位
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn readback_bytes_per_row_pads_to_alignment() {
+        use wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as ALIGN;
+        assert_eq!(readback_bytes_per_row(640), 10 * ALIGN);
+        assert_eq!(readback_bytes_per_row(560), 9 * ALIGN);
+        assert_eq!(readback_bytes_per_row(1), ALIGN);
     }
 }
 
