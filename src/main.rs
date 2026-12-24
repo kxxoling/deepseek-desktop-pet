@@ -26,6 +26,7 @@ mod http;
 mod input;
 mod library;
 mod logging;
+mod pet_settings;
 mod physics;
 mod platform;
 mod positions;
@@ -150,6 +151,10 @@ struct App {
     gpu: Arc<render::Gpu>,
     proxy: EventLoopProxy<UserEvent>,
     pets: Vec<PetWindow>,
+    /// 每只宠物各自的设置（与 `pets` 按下标一一对应）
+    pet_settings: Vec<pet_settings::PetSettings>,
+    /// 上次存档里每只宠物的设置，新增时按先后逐只取用
+    saved_settings: std::collections::VecDeque<pet_settings::PetSettings>,
     /// 碰撞世界（`pets` 与 `physics.pets` 按下标一一对应）
     physics: physics::World,
     last_phys_at: Instant,
@@ -234,6 +239,8 @@ const MENU_CHAT: &str = "app.chat";
 const MENU_SCREEN_PREFIX: &str = "app.screen.";
 /// 设置菜单项 ID 前缀。开关项在它后面只接设置名；其余设置项接「设置名.值」，值是整数，免得 ID 里出现小数点
 const MENU_SET_PREFIX: &str = "app.set.";
+/// 宠物身上右键菜单的「设置」：只改被右键的那一只
+const MENU_PET_SET_PREFIX: &str = "pet.set.";
 /// 隐藏/显示桌宠菜单项
 const MENU_HIDE: &str = "app.hide";
 
@@ -315,7 +322,7 @@ fn base_context_defs(autostart_on: bool, settings: &SettingsSnapshot) -> Vec<Men
         item(MENU_CHAT, "AI 对话"),
         screen_tools_submenu(),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
-        settings_submenu(settings),
+        settings_submenu(MENU_PET_SET_PREFIX, settings),
         item(MENU_EXIT, "退出"),
     ]
 }
@@ -384,20 +391,31 @@ impl SettingsSnapshot {
             explain_on: config::get_bool(explain::ENABLED_KEY).unwrap_or(false),
         }
     }
+
+    /// 把窗口级的几项换成某一只宠物自己的值，用来给它的右键菜单标出当前档
+    fn with_pet(mut self, pet: &pet_settings::PetSettings) -> Self {
+        self.opacity = pet.opacity;
+        self.speed = pet.speed;
+        self.lock = pet.lock;
+        self.shift_only = pet.shift_only;
+        self.power_on = pet.power_save_idle_secs > 0;
+        self.throw_level =
+            config::nearest_level(&physics::THROW_LEVELS.map(|(_, v)| v), pet.throw_strength);
+        self
+    }
 }
 
 /// 不透明度档位（步进 10%，下限与 `config::OPACITY_MIN` 一致）
 const OPACITY_LEVELS: [u32; 10] = [100, 90, 80, 70, 60, 50, 40, 30, 20, 10];
 /// 播放速率档位（步进 0.25）
 const SPEED_LEVELS: [u32; 5] = [100, 125, 150, 175, 200];
-/// 省电开启时的闲置秒数（关闭为 0）
-const POWER_ON_SECS: i64 = 30;
 /// 音量档位（步进 10%）
 const VOLUME_LEVELS: [i64; 10] = [100, 90, 80, 70, 60, 50, 40, 30, 20, 10];
 
-/// 「设置」子菜单：不透明度与播放速率按档位选取（当前档带「✓」前缀），开关用勾选项；改动即时生效，无需重启
+/// 「设置」子菜单：不透明度与播放速率按档位选取（当前档带「✓」前缀），开关用勾选项；改动即时生效，无需重启。
+/// 设置项的 ID 带调用方给的前缀：托盘菜单改的是全局默认值，右键菜单里窗口级的几项只改被右键的那一只
 #[allow(clippy::too_many_lines)] // 菜单内容的罗列，拆成小函数反而难读
-fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
+fn settings_submenu(prefix: &str, snap: &SettingsSnapshot) -> MenuItemDef {
     MenuItemDef::Submenu {
         label: "设置".to_string(),
         children: vec![
@@ -411,7 +429,7 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
                         } else {
                             format!("{lv}%")
                         };
-                        item(&format!("{MENU_SET_PREFIX}opacity.{lv}"), &label)
+                        item(&format!("{prefix}opacity.{lv}"), &label)
                     })
                     .collect(),
             },
@@ -425,29 +443,21 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
                         } else {
                             format!("{lv}%")
                         };
-                        item(&format!("{MENU_SET_PREFIX}speed.{lv}"), &label)
+                        item(&format!("{prefix}speed.{lv}"), &label)
                     })
                     .collect(),
             },
-            check(&format!("{MENU_SET_PREFIX}lock"), "锁定位置", snap.lock),
+            check(&format!("{prefix}lock"), "锁定位置", snap.lock),
             check(
-                &format!("{MENU_SET_PREFIX}shift"),
+                &format!("{prefix}shift"),
                 "仅限 SHIFT 拖动",
                 snap.shift_only,
             ),
-            check(
-                &format!("{MENU_SET_PREFIX}power"),
-                "省电模式",
-                snap.power_on,
-            ),
+            check(&format!("{prefix}power"), "省电模式", snap.power_on),
             MenuItemDef::Submenu {
                 label: "声音".to_string(),
                 children: vec![
-                    check(
-                        &format!("{MENU_SET_PREFIX}sound"),
-                        "点击音效",
-                        snap.sound_on,
-                    ),
+                    check(&format!("{prefix}sound"), "点击音效", snap.sound_on),
                     MenuItemDef::Submenu {
                         label: "音量".to_string(),
                         children: VOLUME_LEVELS
@@ -458,11 +468,11 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
                                 } else {
                                     format!("{lv}%")
                                 };
-                                item(&format!("{MENU_SET_PREFIX}vol.{lv}"), &label)
+                                item(&format!("{prefix}vol.{lv}"), &label)
                             })
                             .collect(),
                     },
-                    check(&format!("{MENU_SET_PREFIX}tts"), "朗读台词", snap.tts_on),
+                    check(&format!("{prefix}tts"), "朗读台词", snap.tts_on),
                 ],
             },
             MenuItemDef::Submenu {
@@ -479,12 +489,12 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
                                 } else {
                                     name.to_string()
                                 };
-                                item(&format!("{MENU_SET_PREFIX}idle.{i}"), &label)
+                                item(&format!("{prefix}idle.{i}"), &label)
                             })
                             .collect(),
                     },
                     check(
-                        &format!("{MENU_SET_PREFIX}clicktalk"),
+                        &format!("{prefix}clicktalk"),
                         "点击回应",
                         snap.click_talk_on,
                     ),
@@ -499,7 +509,7 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
                                 } else {
                                     name.to_string()
                                 };
-                                item(&format!("{MENU_SET_PREFIX}chance.{i}"), &label)
+                                item(&format!("{prefix}chance.{i}"), &label)
                             })
                             .collect(),
                     },
@@ -514,7 +524,7 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
                                 } else {
                                     name.to_string()
                                 };
-                                item(&format!("{MENU_SET_PREFIX}image.{i}"), &label)
+                                item(&format!("{prefix}image.{i}"), &label)
                             })
                             .collect(),
                     },
@@ -534,7 +544,7 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
                                 } else {
                                     name.to_string()
                                 };
-                                item(&format!("{MENU_SET_PREFIX}imgscale.{i}"), &label)
+                                item(&format!("{prefix}imgscale.{i}"), &label)
                             })
                             .collect(),
                     },
@@ -549,7 +559,7 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
                                 } else {
                                     name.to_string()
                                 };
-                                item(&format!("{MENU_SET_PREFIX}throw.{i}"), &label)
+                                item(&format!("{prefix}throw.{i}"), &label)
                             })
                             .collect(),
                     },
@@ -558,32 +568,16 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
             MenuItemDef::Submenu {
                 label: "提醒".to_string(),
                 children: vec![
-                    check(
-                        &format!("{MENU_SET_PREFIX}todorem"),
-                        "待办提醒",
-                        snap.todo_on,
-                    ),
-                    check(
-                        &format!("{MENU_SET_PREFIX}festrem"),
-                        "节日提醒",
-                        snap.festival_on,
-                    ),
-                    check(
-                        &format!("{MENU_SET_PREFIX}weather"),
-                        "天气预报",
-                        snap.weather_on,
-                    ),
-                    check(
-                        &format!("{MENU_SET_PREFIX}chime"),
-                        "整点报时",
-                        snap.chime_on,
-                    ),
+                    check(&format!("{prefix}todorem"), "待办提醒", snap.todo_on),
+                    check(&format!("{prefix}festrem"), "节日提醒", snap.festival_on),
+                    check(&format!("{prefix}weather"), "天气预报", snap.weather_on),
+                    check(&format!("{prefix}chime"), "整点报时", snap.chime_on),
                 ],
             },
             MenuItemDef::Submenu {
                 label: "AI".to_string(),
                 children: vec![check(
-                    &format!("{MENU_SET_PREFIX}explain"),
+                    &format!("{prefix}explain"),
                     "吃掉文件时讲解内容",
                     snap.explain_on,
                 )],
@@ -621,7 +615,7 @@ fn tray_menu_defs(
         item(MENU_CHAT, "AI 对话"),
         screen_tools_submenu(),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
-        settings_submenu(settings),
+        settings_submenu(MENU_SET_PREFIX, settings),
         item(MENU_EXIT, "退出"),
     ];
     append_character_submenu(&mut defs, chars, current);
@@ -980,6 +974,12 @@ impl App {
         });
         // 多开随机起始相位
         let offset = (anim::rand_u64() % 150) as usize;
+        // 存档里的设置按新增的先后还回去；不是从存档恢复的，从全局默认值起步
+        let settings = self
+            .saved_settings
+            .front()
+            .cloned()
+            .unwrap_or_else(pet_settings::PetSettings::global);
         match PetWindow::new(
             event_loop,
             self.lib.clone(),
@@ -987,8 +987,11 @@ impl App {
             self.gpu.clone(),
             pos,
             offset,
+            &settings,
         ) {
             Ok(pet) => {
+                self.saved_settings.pop_front();
+                self.pet_settings.push(settings);
                 log::info!(
                     "新增宠物窗口 {:?}（共 {} 只）",
                     pet.id(),
@@ -1014,6 +1017,7 @@ impl App {
         if let Some(pos) = self.pets.iter().position(|p| p.id() == id) {
             self.pets.remove(pos);
             self.physics.pets.remove(pos);
+            self.pet_settings.remove(pos);
             log::info!("关闭宠物窗口（剩余 {} 只）", self.pets.len());
             if self.pets.is_empty() {
                 log::info!("全部窗口已关闭，托盘保活中（托盘「新增一只」可召回）");
@@ -1054,7 +1058,7 @@ impl App {
         }
     }
 
-    /// 应用设置菜单的一项改动：写入 config，对所有窗口立即生效，并重建两处菜单刷新显示
+    /// 应用托盘菜单「设置」里的一项改动：写入 config 作为全局默认值，对所有窗口立即生效，并重建两处菜单刷新显示
     #[allow(clippy::too_many_lines)] // 一个设置项一个分支的平铺写法
     fn apply_setting(&mut self, rest: &str) {
         let (name, value) = split_setting_id(rest);
@@ -1084,7 +1088,10 @@ impl App {
             }
             "power" => {
                 let on = config::get_i64("power_saving_idle_secs").unwrap_or(0) == 0;
-                config::set("power_saving_idle_secs", if on { POWER_ON_SECS } else { 0 });
+                config::set(
+                    "power_saving_idle_secs",
+                    if on { pet_settings::POWER_ON_SECS } else { 0 },
+                );
             }
             "sound" => {
                 let on = !config::get_bool("click_sound_enabled").unwrap_or(true);
@@ -1173,8 +1180,13 @@ impl App {
             }
             _ => log::debug!("未知设置项：{name}"),
         }
-        for pet in &mut self.pets {
-            pet.refresh_settings();
+        // 窗口级的几项每只宠物各有一份，全局默认值变了就全部换成新的；其余设置窗口不关心
+        if pet_settings::PetSettings::is_window_level(name) {
+            for i in 0..self.pets.len() {
+                self.pet_settings[i] = pet_settings::PetSettings::global();
+                self.pets[i].refresh_settings(&self.pet_settings[i]);
+            }
+            self.save_pet_settings();
         }
         let settings = SettingsSnapshot::from_config();
         if let Ok(menu) = build_context_menu(
@@ -1195,6 +1207,28 @@ impl App {
             )
         {
             tray.set_menu(Some(Box::new(menu)));
+        }
+    }
+
+    /// 应用右键菜单「设置」里的一项改动：窗口级的几项只改被右键的那一只，全局默认值不动；
+    /// 其余设置整个程序一份，与托盘菜单走同一条路
+    fn apply_pet_setting(&mut self, rest: &str) {
+        let (name, value) = split_setting_id(rest);
+        if !pet_settings::PetSettings::is_window_level(name) {
+            self.apply_setting(rest);
+            return;
+        }
+        let Some(target) = self.menu_target else {
+            return;
+        };
+        let Some(pos) = self.pets.iter().position(|p| p.id() == target) else {
+            return;
+        };
+        if self.pet_settings[pos].apply(name, value) {
+            self.pets[pos].refresh_settings(&self.pet_settings[pos]);
+            self.save_pet_settings();
+        } else {
+            log::debug!("未知设置项：{name}");
         }
     }
 
@@ -1227,6 +1261,9 @@ impl App {
             MENU_CHAT => self.toggle_chat(event_loop),
             _ if let Some(rest) = id.strip_prefix(MENU_SET_PREFIX) => {
                 self.apply_setting(rest);
+            }
+            _ if let Some(rest) = id.strip_prefix(MENU_PET_SET_PREFIX) => {
+                self.apply_pet_setting(rest);
             }
             _ if let Some(task) = id.strip_prefix(MENU_SCREEN_PREFIX) => {
                 if let Some(task) = match task {
@@ -1425,6 +1462,18 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(WindowRequest::ShowMenu(x, y)) = self.pets[pos].on_window_event(&event)
                 {
                     self.menu_target = Some(window_id);
+                    // 设置子菜单标的是这一只的当前档，弹出前按它重建
+                    let settings =
+                        SettingsSnapshot::from_config().with_pet(&self.pet_settings[pos]);
+                    if let Ok(menu) = build_context_menu(
+                        &self.lib,
+                        autostart::is_enabled(),
+                        &self.characters,
+                        &self.current_character,
+                        &settings,
+                    ) {
+                        self.ctx_menu = std::rc::Rc::new(menu);
+                    }
                     // 宠物是置顶层，会盖住菜单与它重叠的行并吃掉那里的点击；弹出期间临时降到普通层级，菜单关闭后恢复
                     platform::set_window_level(
                         &self.pets[pos].window,
@@ -2282,19 +2331,40 @@ impl App {
 
     /// 把位置快照写入存档；还在等待显示器的宠物跳过，内容没变不重写
     fn save_positions(&mut self) {
-        let waiting: Vec<WindowId> = self.pending_restore.iter().map(|p| p.pet).collect();
-        let snapshot: Vec<_> = self
-            .pets
-            .iter()
-            .filter_map(|pet| pet.position_snapshot().map(|p| (pet.id(), p)))
-            .collect();
-        let saved = positions::filter_saved(&snapshot, &waiting);
+        let saved = positions::filter_saved(&self.position_snapshot(), &self.waiting_restores());
         let value = positions::to_value(&saved);
         let json = value.to_string();
         if json != self.last_saved_positions {
             self.last_saved_positions = json;
             config::set("pet_positions", value);
         }
+        self.save_pet_settings();
+    }
+
+    /// 目标显示器还没上线、落在临时坐标上的那些宠物
+    fn waiting_restores(&self) -> Vec<WindowId> {
+        self.pending_restore.iter().map(|p| p.pet).collect()
+    }
+
+    fn position_snapshot(&self) -> Vec<(WindowId, positions::PetPos)> {
+        self.pets
+            .iter()
+            .filter_map(|pet| pet.position_snapshot().map(|p| (pet.id(), p)))
+            .collect()
+    }
+
+    /// 每只宠物的设置按 `pet_positions` 的同一个顺序与筛选存档，两份存档的下标才对得上
+    fn save_pet_settings(&self) {
+        let waiting = self.waiting_restores();
+        let saved: Vec<_> = self
+            .pets
+            .iter()
+            .zip(&self.pet_settings)
+            // 没有可用坐标的、等着挪显示器的，与位置存档一样不写
+            .filter(|(pet, _)| pet.position_snapshot().is_some() && !waiting.contains(&pet.id()))
+            .map(|(_, settings)| settings.clone())
+            .collect();
+        config::set(pet_settings::KEY, pet_settings::list_to_value(&saved));
     }
 }
 
@@ -2456,6 +2526,11 @@ fn main() {
             .map_or_default(positions::from_value)
             .into(),
         pending_restore: Vec::new(),
+        pet_settings: Vec::new(),
+        saved_settings: config::get(pet_settings::KEY)
+            .as_ref()
+            .map_or_else(Vec::new, pet_settings::list_from_value)
+            .into(),
         last_saved_positions: String::new(),
         todos: todo::todos_from_value(config::get("todos").as_ref()),
         last_tick: None,
@@ -2619,6 +2694,92 @@ mod tests {
         assert_eq!(parse_pos_env(), None);
     }
 
+    /// 把一份菜单定义里所有层级的 ID 与显示文字摊平
+    fn all_labels(defs: &[MenuItemDef]) -> Vec<(String, String)> {
+        fn walk(defs: &[MenuItemDef], out: &mut Vec<(String, String)>) {
+            for def in defs {
+                match def {
+                    MenuItemDef::Item { id, label } | MenuItemDef::Check { id, label, .. } => {
+                        out.push((id.clone(), label.clone()));
+                    }
+                    MenuItemDef::Submenu { children, .. } => walk(children, out),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(defs, &mut out);
+        out
+    }
+
+    /// 把一份菜单定义里所有层级的 ID 摊平
+    fn all_ids(defs: &[MenuItemDef]) -> Vec<String> {
+        fn walk(defs: &[MenuItemDef], out: &mut Vec<String>) {
+            for def in defs {
+                match def {
+                    MenuItemDef::Item { id, .. } | MenuItemDef::Check { id, .. } => {
+                        out.push(id.clone());
+                    }
+                    MenuItemDef::Submenu { children, .. } => walk(children, out),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(defs, &mut out);
+        out
+    }
+
+    #[test]
+    fn context_settings_target_one_pet_and_tray_settings_are_global() {
+        let one = [char_entry("shenshen", "shenshen")];
+        let ctx = all_ids(&context_menu_defs(&[], false, &one, "shenshen", &snap()));
+        let tray = all_ids(&tray_menu_defs(false, &one, "shenshen", &snap()));
+        // 两处菜单的设置项一一对应，只有前缀不同
+        let ctx_settings: Vec<_> = ctx
+            .iter()
+            .filter_map(|id| id.strip_prefix(MENU_PET_SET_PREFIX))
+            .collect();
+        let tray_settings: Vec<_> = tray
+            .iter()
+            .filter_map(|id| id.strip_prefix(MENU_SET_PREFIX))
+            .collect();
+        assert_eq!(ctx_settings, tray_settings);
+        assert!(ctx_settings.contains(&"lock") && ctx_settings.contains(&"opacity.70"));
+        assert!(!ctx.iter().any(|id| id.starts_with(MENU_SET_PREFIX)));
+        assert!(!tray.iter().any(|id| id.starts_with(MENU_PET_SET_PREFIX)));
+    }
+
+    #[test]
+    fn snapshot_marks_the_levels_of_one_pet() {
+        let pet = pet_settings::PetSettings {
+            opacity: 0.6,
+            speed: 1.25,
+            lock: true,
+            shift_only: true,
+            power_save_idle_secs: pet_settings::POWER_ON_SECS,
+            throw_strength: physics::THROW_LEVELS[2].1,
+        };
+        let snap = SettingsSnapshot::from_config().with_pet(&pet);
+        let MenuItemDef::Submenu { children, .. } = settings_submenu(MENU_PET_SET_PREFIX, &snap)
+        else {
+            panic!("设置不是子菜单");
+        };
+        let ids = all_ids(&children);
+        for id in ["pet.set.opacity.60", "pet.set.speed.125"] {
+            assert!(ids.iter().any(|have| have == id), "{id}");
+        }
+        // 档位的标记只有一处；开关按这一只的值勾选
+        let marked = all_labels(&children)
+            .iter()
+            .filter(|(id, label)| id.starts_with("pet.set.opacity.") && label.starts_with("✓"))
+            .count();
+        assert_eq!(marked, 1);
+        let MenuItemDef::Check { id, checked, .. } = &children[2] else {
+            panic!("第三项不是开关");
+        };
+        assert_eq!(id, "pet.set.lock");
+        assert!(*checked);
+    }
+
     fn snap() -> SettingsSnapshot {
         SettingsSnapshot {
             opacity: 1.0,
@@ -2689,7 +2850,7 @@ mod tests {
         sn.opacity = 0.7;
         sn.speed = 1.5;
         sn.lock = true;
-        let MenuItemDef::Submenu { children, .. } = settings_submenu(&sn) else {
+        let MenuItemDef::Submenu { children, .. } = settings_submenu(MENU_SET_PREFIX, &sn) else {
             unreachable!();
         };
         // 前两级是档位子菜单，后三个是开关
@@ -2850,7 +3011,7 @@ mod tests {
 
         // 菜单里的设置项分两类，ID 的形式不同：开关只有设置名，如 app.set.lock；不透明度、音量这类要从几个值里选一项的设置是「设置名.值」，如 app.set.opacity.80。
         // apply_setting 按这个形式解析两类 ID，这里逐个检查，确认菜单里没有格式不对的 ID
-        let settings = settings_submenu(&snap());
+        let settings = settings_submenu(MENU_SET_PREFIX, &snap());
         let (mut switches, mut choices) = (Vec::new(), Vec::new());
         collect_settings_ids(&settings, &mut switches, &mut choices);
         assert!(switches.contains(&"app.set.lock") && choices.contains(&"app.set.opacity.100"));

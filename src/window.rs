@@ -91,17 +91,17 @@ pub struct PetWindow {
     rotate_scratch: Vec<u8>,
     /// 最近一次交互时刻（省电判定用）
     last_interaction: Instant,
-    /// 锁定位置：不受理拖拽（点击/双击不受影响，config `lock_position`）
+    /// 锁定位置：不受理拖拽（点击/双击不受影响）
     lock_position: bool,
-    /// 仅允许按住 SHIFT 拖动（config `shift_drag_only`）
+    /// 仅允许按住 SHIFT 拖动
     shift_drag_only: bool,
     /// 当前键盘修饰键状态（SHIFT 拖动模式判定用）
     modifiers: winit::keyboard::ModifiersState,
-    /// 省电阈值秒数（0=关闭，config `power_saving_idle_secs`）
+    /// 省电阈值秒数（0=关闭）
     power_save_idle_secs: u64,
     /// 已渲染帧计数（省电时隔帧渲染的除法基准）
     render_step: u64,
-    /// 甩出力度的倍率（config `throw_strength`，读取时已限制在范围内）
+    /// 甩出力度的倍率（读取时已限制在范围内）
     throw_mult: f64,
 }
 
@@ -124,6 +124,7 @@ impl PetWindow {
         gpu: Arc<Gpu>,
         pos: Option<(f64, f64)>,
         frame_offset: usize,
+        settings: &crate::pet_settings::PetSettings,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let attrs = Window::default_attributes()
             .with_title("ds-pet")
@@ -179,10 +180,8 @@ impl PetWindow {
             lib.first_frame(&idle).cloned().expect("idle 首帧缺失"),
             lib.get_or_load(&idle, crate::clip_loader(&proxy)),
         );
-        // config 的播放速率（默认 1.0），超出范围的值由 set_speed 处理
-        if let Some(speed) = crate::config::get_f64("playback_speed") {
-            anim.set_speed(speed);
-        }
+        // 超出范围的速率由 set_speed 处理
+        anim.set_speed(settings.speed);
         // trigger_clip 的候选片段池：events 类全部片段，首帧直接共享库缓存
         anim.set_event_clips(
             lib.clips_in_category("events")
@@ -195,8 +194,7 @@ impl PetWindow {
             anim.frame_idx = frame_offset % anim.frame_len().max(1);
         }
 
-        // config 的不透明度（默认 1.0），用 clamp_opacity 限制在合法范围内
-        let opacity = crate::config::get_f64("opacity").map_or(1.0, crate::config::clamp_opacity);
+        let opacity = settings.opacity;
         platform::set_window_opacity(&window, opacity);
         let mut pet = Self {
             window,
@@ -233,14 +231,12 @@ impl PetWindow {
             knock_landed_at: None,
             rotate_scratch: vec![0u8; FRAME_BYTES],
             last_interaction: Instant::now(),
-            lock_position: crate::config::get_bool("lock_position").unwrap_or(false),
-            shift_drag_only: crate::config::get_bool("shift_drag_only").unwrap_or(false),
+            lock_position: settings.lock,
+            shift_drag_only: settings.shift_only,
             modifiers: winit::keyboard::ModifiersState::default(),
-            power_save_idle_secs: crate::config::get_i64("power_saving_idle_secs")
-                .map_or(0, |v| v.max(0) as u64),
+            power_save_idle_secs: settings.power_save_idle_secs,
             render_step: 0,
-            throw_mult: crate::config::get_f64("throw_strength")
-                .map_or(1.0, crate::physics::clamp_throw_strength),
+            throw_mult: settings.throw_strength,
         };
         pet.blit();
         Ok(pet)
@@ -1029,23 +1025,18 @@ impl PetWindow {
         self.blit();
     }
 
-    /// 重新从 config 读取各项设置并立即生效（设置菜单改动后调用）：不透明度、播放速率、甩出力度、锁定与 SHIFT 拖动、省电阈值
-    pub fn refresh_settings(&mut self) {
-        let opacity = crate::config::get_f64("opacity").map_or(1.0, crate::config::clamp_opacity);
-        platform::set_window_opacity(&self.window, opacity);
+    /// 换上另一份设置并立即生效（设置菜单改动后调用）：不透明度、播放速率、甩出力度、锁定与 SHIFT 拖动、省电阈值
+    pub fn refresh_settings(&mut self, settings: &crate::pet_settings::PetSettings) {
+        platform::set_window_opacity(&self.window, settings.opacity);
         #[cfg(target_os = "windows")]
         {
-            self.opacity = opacity;
+            self.opacity = settings.opacity;
         }
-        if let Some(speed) = crate::config::get_f64("playback_speed") {
-            self.anim.set_speed(speed);
-        }
-        self.lock_position = crate::config::get_bool("lock_position").unwrap_or(false);
-        self.shift_drag_only = crate::config::get_bool("shift_drag_only").unwrap_or(false);
-        self.power_save_idle_secs =
-            crate::config::get_i64("power_saving_idle_secs").map_or(0, |v| v.max(0) as u64);
-        self.throw_mult = crate::config::get_f64("throw_strength")
-            .map_or(1.0, crate::physics::clamp_throw_strength);
+        self.anim.set_speed(settings.speed);
+        self.lock_position = settings.lock;
+        self.shift_drag_only = settings.shift_only;
+        self.power_save_idle_secs = settings.power_save_idle_secs;
+        self.throw_mult = settings.throw_strength;
         self.blit();
     }
 
