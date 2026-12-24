@@ -15,6 +15,7 @@ mod bubble;
 mod bubble_window;
 mod character;
 mod config;
+mod festival;
 mod input;
 mod library;
 mod logging;
@@ -109,6 +110,10 @@ struct App {
     todos: Vec<todo::Todo>,
     /// 定时功能上一次检查的时刻；为 `None` 表示启动后还没检查过，第一次检查只记时刻不触发
     last_tick: Option<jiff::ZonedDateTime>,
+    /// 节日祝福的计时器，每天早上九点看一眼今天是不是节日
+    festival_timer: schedule::Timer,
+    /// config `custom_festivals` 里的自定义节日
+    custom_festivals: Vec<festival::Festival>,
     last_pos_check: Instant,
     // muda::Menu 非 Send/Sync，用 Rc 即可（仅主线程使用）
     ctx_menu: std::rc::Rc<muda::Menu>,
@@ -240,6 +245,7 @@ struct SettingsSnapshot {
     image_scale_level: usize,
     throw_level: usize,
     todo_on: bool,
+    festival_on: bool,
 }
 
 impl SettingsSnapshot {
@@ -276,6 +282,7 @@ impl SettingsSnapshot {
                 config::get_f64("throw_strength").unwrap_or(1.0),
             ),
             todo_on: config::get_bool("todo_reminders").unwrap_or(true),
+            festival_on: config::get_bool("festival_reminders").unwrap_or(true),
         }
     }
 }
@@ -451,11 +458,18 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
             },
             MenuItemDef::Submenu {
                 label: "提醒".to_string(),
-                children: vec![check(
-                    &format!("{MENU_SET_PREFIX}todorem"),
-                    "待办提醒",
-                    snap.todo_on,
-                )],
+                children: vec![
+                    check(
+                        &format!("{MENU_SET_PREFIX}todorem"),
+                        "待办提醒",
+                        snap.todo_on,
+                    ),
+                    check(
+                        &format!("{MENU_SET_PREFIX}festrem"),
+                        "节日提醒",
+                        snap.festival_on,
+                    ),
+                ],
             },
         ],
     }
@@ -950,6 +964,10 @@ impl App {
                 let on = !config::get_bool("todo_reminders").unwrap_or(true);
                 config::set("todo_reminders", on);
             }
+            "festrem" => {
+                let on = !config::get_bool("festival_reminders").unwrap_or(true);
+                config::set("festival_reminders", on);
+            }
             "vol" => {
                 let Some(v) = percent else { return };
                 let pct = (v * 100.0).round() as i64;
@@ -1375,6 +1393,35 @@ impl App {
         let now = jiff::ZonedDateTime::now();
         let last = self.last_tick.replace(now.clone());
         self.remind_todos(last.as_ref(), &now);
+        self.remind_festivals(last.as_ref(), &now);
+    }
+
+    /// 到了早上的点就看今天有哪些节日，有就逐个说一句祝福；提醒关着或没有宠物可以说话时，这一轮直接跳过不补
+    fn remind_festivals(&mut self, last: Option<&jiff::ZonedDateTime>, now: &jiff::ZonedDateTime) {
+        if !self.festival_timer.due(last, now) {
+            return;
+        }
+        self.festival_timer.reschedule(now);
+        if !config::get_bool("festival_reminders").unwrap_or(true) {
+            return;
+        }
+        let Some(speaker) = self.pets.first().map(window::PetWindow::id) else {
+            return;
+        };
+        let today = festival::festivals_on(now.date(), &self.custom_festivals);
+        for f in today {
+            let line = festival::greeting(&f.name);
+            log::info!("节日提醒：{}", f.name);
+            crate::tts::speak(&line);
+            self.show_bubble(
+                speaker,
+                crate::bubble::BubbleContent {
+                    media: crate::bubble::BubbleMedia::Text(line),
+                    duration_secs: 0.0,
+                    priority: crate::bubble::Priority::Normal,
+                },
+            );
+        }
     }
 
     /// 到点的待办逐条提醒（气泡 + 朗读）并从配置里移除；提醒关着、没有待办或没有宠物可以说话时不动待办。
@@ -1617,6 +1664,15 @@ fn main() {
         last_saved_positions: String::new(),
         todos: todo::todos_from_value(config::get("todos").as_ref()),
         last_tick: None,
+        festival_timer: schedule::Timer::new(
+            jiff::tz::TimeZone::system(),
+            schedule::Rule::Daily {
+                hour: festival::GREETING_HOUR,
+                minute: 0,
+            },
+            &jiff::ZonedDateTime::now(),
+        ),
+        custom_festivals: festival::custom_from_value(config::get("custom_festivals").as_ref()),
         last_pos_check: Instant::now(),
         ctx_menu,
         tray,
@@ -1675,9 +1731,9 @@ mod tests {
         let tray_defs = tray_menu_defs(false, &[], "shenshen", &snap());
         let mut tray = Vec::new();
         collect_ids(&tray_defs, &mut tray);
-        // 顶层：右键八项、托盘六项（都含新增、显隐、自启与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 1）
-        assert_eq!(ctx.len(), 53);
-        assert_eq!(tray.len(), 51);
+        // 顶层：右键八项、托盘六项（都含新增、显隐、自启与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 2）
+        assert_eq!(ctx.len(), 54);
+        assert_eq!(tray.len(), 52);
         assert!(ctx.contains(&MENU_CLOSE));
         assert!(!tray.contains(&MENU_CLOSE));
         for id in [MENU_NEW, MENU_LOGS, MENU_EXIT] {
@@ -1764,6 +1820,7 @@ mod tests {
             image_scale_level: 1,
             throw_level: 1,
             todo_on: true,
+            festival_on: true,
         }
     }
 
