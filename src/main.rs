@@ -445,7 +445,7 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
     }
 }
 
-/// 托盘菜单（无「关闭这只」：托盘不指向具体窗口）
+/// 托盘菜单（无「关闭这只」：托盘不指向具体窗口；显隐针对全部桌宠，所以保留）
 fn tray_menu_defs(
     autostart_on: bool,
     chars: &[CharacterEntry],
@@ -454,6 +454,7 @@ fn tray_menu_defs(
 ) -> Vec<MenuItemDef> {
     let mut defs = vec![
         item(MENU_NEW, "新增一只"),
+        item(MENU_HIDE, "隐藏桌宠"),
         item(MENU_LOGS, "打开日志文件夹"),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
         settings_submenu(settings),
@@ -1611,9 +1612,9 @@ mod tests {
         let tray_defs = tray_menu_defs(false, &[], "shenshen", &snap());
         let mut tray = Vec::new();
         collect_ids(&tray_defs, &mut tray);
-        // 顶层：右键八项、托盘五项（都含自启与设置，只有右键含回旋）；这里统计的是全部层级，「设置」子树贡献 45 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6）
+        // 顶层：右键八项、托盘六项（都含新增、显隐、自启与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 45 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6）
         assert_eq!(ctx.len(), 52);
-        assert_eq!(tray.len(), 49);
+        assert_eq!(tray.len(), 50);
         assert!(ctx.contains(&MENU_CLOSE));
         assert!(!tray.contains(&MENU_CLOSE));
         for id in [MENU_NEW, MENU_LOGS, MENU_EXIT] {
@@ -1711,13 +1712,13 @@ mod tests {
 
     #[test]
     fn character_submenu_only_with_multiple() {
-        // 单角色不出现子菜单，结构不变（右键 8 项、托盘 5 项，都含自启与设置）
+        // 单角色不出现子菜单，结构不变（右键 8 项、托盘 6 项，都含自启与设置）
         let one = [char_entry("shenshen", "shenshen")];
         assert_eq!(
             context_menu_defs(&[], false, &one, "shenshen", &snap()).len(),
             8
         );
-        assert_eq!(tray_menu_defs(false, &one, "shenshen", &snap()).len(), 5);
+        assert_eq!(tray_menu_defs(false, &one, "shenshen", &snap()).len(), 6);
         // 双角色：在「退出」前插入「角色」子菜单，当前角色的一项带「✓」前缀
         let two = [
             char_entry("shenshen", "申申"),
