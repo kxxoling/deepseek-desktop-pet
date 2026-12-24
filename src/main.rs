@@ -34,6 +34,7 @@ mod topmost;
 mod tray;
 mod tts;
 mod updates;
+mod weather;
 mod window;
 
 use std::sync::Arc;
@@ -74,6 +75,11 @@ pub enum UserEvent {
         line: String,
     },
     ExitApp,
+    /// 一次天气查询有了结果；`manual` 为真表示是用户点了菜单触发的
+    WeatherChecked {
+        manual: bool,
+        result: Result<(String, weather::Weather), String>,
+    },
     /// 一次更新检查有了结果；`manual` 为真表示是用户点了菜单触发的
     UpdateChecked {
         manual: bool,
@@ -125,6 +131,8 @@ struct App {
     custom_festivals: Vec<festival::Festival>,
     /// 整点报时的计时器
     chime_timer: schedule::Timer,
+    /// 每天早上报天气的计时器
+    weather_timer: schedule::Timer,
     /// 上次自动检查更新的时刻；启动后第一轮主循环就查
     last_update_check: Option<Instant>,
     /// 是否有一次更新检查还在后台进行
@@ -164,6 +172,8 @@ const MENU_SPIN: &str = "app.spin";
 const MENU_DIVINATION: &str = "app.divination";
 /// 检查更新菜单项
 const MENU_UPDATE: &str = "app.update";
+/// 今天天气菜单项
+const MENU_WEATHER: &str = "app.weather";
 /// 设置菜单项 ID 前缀。开关项在它后面只接设置名；其余设置项接「设置名.值」，值是整数，免得 ID 里出现小数点
 const MENU_SET_PREFIX: &str = "app.set.";
 /// 隐藏/显示桌宠菜单项
@@ -242,6 +252,7 @@ fn base_context_defs(autostart_on: bool, settings: &SettingsSnapshot) -> Vec<Men
         item(MENU_DIVINATION, "每日一签"),
         item(MENU_LOGS, "打开日志文件夹"),
         item(MENU_UPDATE, "检查更新"),
+        item(MENU_WEATHER, "今天天气"),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
         settings_submenu(settings),
         item(MENU_EXIT, "退出"),
@@ -268,6 +279,7 @@ struct SettingsSnapshot {
     todo_on: bool,
     festival_on: bool,
     chime_on: bool,
+    weather_on: bool,
 }
 
 impl SettingsSnapshot {
@@ -306,6 +318,7 @@ impl SettingsSnapshot {
             todo_on: config::get_bool("todo_reminders").unwrap_or(true),
             festival_on: config::get_bool("festival_reminders").unwrap_or(true),
             chime_on: config::get_bool(chime::ENABLED_KEY).unwrap_or(false),
+            weather_on: config::get_bool("show_weather").unwrap_or(true),
         }
     }
 }
@@ -493,6 +506,11 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
                         snap.festival_on,
                     ),
                     check(
+                        &format!("{MENU_SET_PREFIX}weather"),
+                        "天气预报",
+                        snap.weather_on,
+                    ),
+                    check(
                         &format!("{MENU_SET_PREFIX}chime"),
                         "整点报时",
                         snap.chime_on,
@@ -515,6 +533,7 @@ fn tray_menu_defs(
         item(MENU_HIDE, "隐藏桌宠"),
         item(MENU_LOGS, "打开日志文件夹"),
         item(MENU_UPDATE, "检查更新"),
+        item(MENU_WEATHER, "今天天气"),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
         settings_submenu(settings),
         item(MENU_EXIT, "退出"),
@@ -1001,6 +1020,10 @@ impl App {
                 let on = !config::get_bool(chime::ENABLED_KEY).unwrap_or(false);
                 config::set(chime::ENABLED_KEY, on);
             }
+            "weather" => {
+                let on = !config::get_bool("show_weather").unwrap_or(true);
+                config::set("show_weather", on);
+            }
             "vol" => {
                 let Some(v) = percent else { return };
                 let pct = (v * 100.0).round() as i64;
@@ -1109,6 +1132,7 @@ impl App {
             }
             MENU_DIVINATION => self.report_daily_lot(),
             MENU_UPDATE => self.check_for_update(true),
+            MENU_WEATHER => self.fetch_weather(true),
             _ if let Some(rest) = id.strip_prefix(MENU_SET_PREFIX) => {
                 self.apply_setting(rest);
             }
@@ -1217,6 +1241,7 @@ impl ApplicationHandler<UserEvent> for App {
                     },
                 );
             }
+            UserEvent::WeatherChecked { manual, result } => self.on_weather_checked(manual, result),
             UserEvent::UpdateChecked { manual, result } => self.on_update_checked(manual, result),
             UserEvent::ExitApp => {
                 crate::tts::cleanup();
@@ -1426,6 +1451,44 @@ impl App {
         }
     }
 
+    /// 在后台查一次天气：位置用 config 里写死的，没写就按 IP 定位
+    fn fetch_weather(&mut self, manual: bool) {
+        let fixed = weather::location_from_config(
+            config::get_f64("weather_lat"),
+            config::get_f64("weather_lon"),
+            config::get_str("weather_city"),
+        );
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let result = (|| {
+                let place = match fixed {
+                    Some(place) => place,
+                    None => weather::fetch_location_from(weather::LOCATION_API)?,
+                };
+                let weather =
+                    weather::fetch_weather_from(&weather::weather_url(place.lat, place.lon))?;
+                Ok::<_, crate::http::Error>((place.city, weather))
+            })();
+            let result = result.map_err(|e| e.to_string());
+            let _ = proxy.send_event(UserEvent::WeatherChecked { manual, result });
+        });
+    }
+
+    /// 到了早上报天气的点就查一次；查不到只记日志
+    fn auto_report_weather(
+        &mut self,
+        last: Option<&jiff::ZonedDateTime>,
+        now: &jiff::ZonedDateTime,
+    ) {
+        if !self.weather_timer.due(last, now) {
+            return;
+        }
+        self.weather_timer.reschedule(now);
+        if config::get_bool("show_weather").unwrap_or(true) {
+            self.fetch_weather(false);
+        }
+    }
+
     /// 启动后查一次更新，之后按间隔自动查；上一次还没回来就不重复发。config `check_updates` 关掉就完全不查
     fn auto_check_update(&mut self, now: Instant) {
         let due = self
@@ -1525,6 +1588,7 @@ impl App {
         self.remind_todos(last.as_ref(), &now);
         self.remind_festivals(last.as_ref(), &now);
         self.chime(last.as_ref(), &now);
+        self.auto_report_weather(last.as_ref(), &now);
     }
 
     /// 跨过一个整点就报一次时：朗读，并在第一只宠物头上出气泡（没有宠物时只朗读）
@@ -1608,6 +1672,55 @@ impl App {
                 crate::bubble::BubbleContent {
                     media: crate::bubble::BubbleMedia::Text(line),
                     duration_secs: todo::REMINDER_SECS,
+                    priority: crate::bubble::Priority::High,
+                },
+            );
+        }
+    }
+
+    /// 天气查询的结果：用气泡报出来并朗读；查不到只在手动查时提示
+    fn on_weather_checked(
+        &mut self,
+        manual: bool,
+        result: Result<(String, weather::Weather), String>,
+    ) {
+        match result {
+            Ok((place, weather)) => {
+                let text = weather::report(&weather, &place);
+                log::info!("天气：{}", text.lines().next().unwrap_or_default());
+                crate::tts::speak(&text);
+                if let Some(pet) = self.pets.first().map(window::PetWindow::id) {
+                    self.show_bubble(
+                        pet,
+                        crate::bubble::BubbleContent {
+                            media: crate::bubble::BubbleMedia::Text(text),
+                            duration_secs: weather::WEATHER_SECS,
+                            priority: crate::bubble::Priority::Normal,
+                        },
+                    );
+                }
+            }
+            Err(e) => {
+                log::warn!("天气查询失败：{e}");
+                if manual {
+                    self.notify(format!("天气查询失败：{e}"));
+                }
+            }
+        }
+    }
+
+    /// 右键菜单落在哪只宠物身上就由它说，没有目标时由第一只说；一句短话，用默认时长
+    fn notify(&mut self, text: String) {
+        let speaker = self
+            .menu_target
+            .filter(|id| self.pets.iter().any(|p| p.id() == *id))
+            .or_else(|| self.pets.first().map(window::PetWindow::id));
+        if let Some(pet) = speaker {
+            self.show_bubble(
+                pet,
+                crate::bubble::BubbleContent {
+                    media: crate::bubble::BubbleMedia::Text(text),
+                    duration_secs: 0.0,
                     priority: crate::bubble::Priority::High,
                 },
             );
@@ -1832,6 +1945,14 @@ fn main() {
         custom_festivals: festival::custom_from_value(config::get("custom_festivals").as_ref()),
         last_update_check: None,
         update_in_flight: false,
+        weather_timer: schedule::Timer::new(
+            jiff::tz::TimeZone::system(),
+            schedule::Rule::Daily {
+                hour: weather::REPORT_HOUR,
+                minute: 0,
+            },
+            &jiff::ZonedDateTime::now(),
+        ),
         chime_timer: schedule::Timer::new(
             jiff::tz::TimeZone::system(),
             schedule::Rule::Hourly,
@@ -1895,9 +2016,9 @@ mod tests {
         let tray_defs = tray_menu_defs(false, &[], "shenshen", &snap());
         let mut tray = Vec::new();
         collect_ids(&tray_defs, &mut tray);
-        // 顶层：右键十项、托盘七项（都含新增、自启、检查更新与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 3）
-        assert_eq!(ctx.len(), 57);
-        assert_eq!(tray.len(), 54);
+        // 顶层：右键十一项、托盘八项（都含新增、自启、检查更新、天气与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 4）
+        assert_eq!(ctx.len(), 59);
+        assert_eq!(tray.len(), 56);
         assert!(ctx.contains(&MENU_CLOSE));
         assert!(!tray.contains(&MENU_CLOSE));
         for id in [MENU_NEW, MENU_LOGS, MENU_EXIT] {
@@ -1986,6 +2107,7 @@ mod tests {
             todo_on: true,
             festival_on: true,
             chime_on: false,
+            weather_on: true,
         }
     }
 
@@ -1998,22 +2120,22 @@ mod tests {
 
     #[test]
     fn character_submenu_only_with_multiple() {
-        // 单角色不出现子菜单，结构不变（右键 10 项、托盘 7 项，都含自启、检查更新与设置）
+        // 单角色不出现子菜单，结构不变（右键 11 项、托盘 8 项，都含自启、检查更新、天气与设置）
         let one = [char_entry("shenshen", "shenshen")];
         assert_eq!(
             context_menu_defs(&[], false, &one, "shenshen", &snap()).len(),
-            10
+            11
         );
-        assert_eq!(tray_menu_defs(false, &one, "shenshen", &snap()).len(), 7);
+        assert_eq!(tray_menu_defs(false, &one, "shenshen", &snap()).len(), 8);
         // 双角色：在「退出」前插入「角色」子菜单，当前角色的一项带「✓」前缀
         let two = [
             char_entry("shenshen", "申申"),
             char_entry("test", "测试角色"),
         ];
         let defs = context_menu_defs(&[], false, &two, "test", &snap());
-        // 顺序：新增/隐藏/关闭/黄金回旋/每日一签/日志/检查更新/自启/设置/角色/退出
-        let MenuItemDef::Submenu { label, children } = &defs[9] else {
-            panic!("第十项应为角色子菜单");
+        // 顺序：新增/隐藏/关闭/黄金回旋/每日一签/日志/检查更新/今天天气/自启/设置/角色/退出
+        let MenuItemDef::Submenu { label, children } = &defs[10] else {
+            panic!("第十一项应为角色子菜单");
         };
         assert_eq!(label, "角色");
         assert_eq!(children.len(), 2);
@@ -2026,7 +2148,7 @@ mod tests {
             unreachable!();
         };
         assert_eq!(label, "✓ 测试角色");
-        assert_eq!(defs.len(), 11);
+        assert_eq!(defs.len(), 12);
     }
 
     #[test]
@@ -2105,7 +2227,7 @@ mod tests {
     fn anim_submenu_appends_and_prefixes() {
         let defs = context_menu_defs(&["balance".to_string()], false, &[], "shenshen", &snap());
         // 基础八项之上插入「动画」子菜单
-        assert_eq!(defs.len(), 11);
+        assert_eq!(defs.len(), 12);
         let MenuItemDef::Submenu { label, children } = &defs[2] else {
             panic!("第三项应为动画子菜单");
         };
@@ -2118,7 +2240,7 @@ mod tests {
         // 没有子分类时不追加
         assert_eq!(
             context_menu_defs(&[], false, &[], "shenshen", &snap()).len(),
-            10
+            11
         );
     }
 
