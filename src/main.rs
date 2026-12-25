@@ -7,6 +7,7 @@
     windows_subsystem = "windows"
 )]
 
+mod agent_link;
 mod anim;
 mod assets;
 mod audio;
@@ -88,6 +89,12 @@ pub enum UserEvent {
         task: screen::Task,
         result: Result<String, String>,
     },
+    /// 后台线程从某个 Agent 的事件文件里读到了一个事件
+    AgentEvent {
+        key: String,
+        name: String,
+        event: agent_link::Event,
+    },
     /// 吃掉的文件讲解出来了；`Err` 带失败原因
     FileExplained {
         file_name: String,
@@ -141,6 +148,8 @@ struct App {
     current_character: String,
     /// 全部桌宠当前是否隐藏；隐藏时不播动画、不算物理
     pets_hidden: bool,
+    /// 每个 Agent 上一次的状态，用来判断状态有没有变
+    agent_states: std::collections::HashMap<String, agent_link::State>,
     /// 全屏自动隐藏的上次检测时刻（2 秒轮询一次）
     fullscreen_check_at: Instant,
     /// 置顶看门狗的上次检查时刻；启动后第一轮主循环即检查
@@ -242,6 +251,10 @@ const MENU_SCREEN_PREFIX: &str = "app.screen.";
 const MENU_SET_PREFIX: &str = "app.set.";
 /// 自定义的命令：后面跟它在 config 列表里的下标
 const MENU_COMMAND_PREFIX: &str = "app.cmd.";
+/// Agent 事件文件的轮询间隔
+const AGENT_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+/// 「Agent 联动」里某个 Agent 的开关，后面跟它的 key
+const MENU_AGENT_PREFIX: &str = "app.agent.";
 /// 宠物身上右键菜单的「设置」：只改被右键的那一只
 const MENU_PET_SET_PREFIX: &str = "pet.set.";
 /// 隐藏/显示桌宠菜单项
@@ -329,6 +342,7 @@ fn base_context_defs(autostart_on: bool, settings: &SettingsSnapshot) -> Vec<Men
         item(MENU_EXIT, "退出"),
     ];
     insert_custom_commands(&mut defs);
+    defs.extend(agent_link_submenu());
     defs
 }
 
@@ -630,6 +644,7 @@ fn tray_menu_defs(
         item(MENU_EXIT, "退出"),
     ];
     insert_custom_commands(&mut defs);
+    defs.extend(agent_link_submenu());
     append_character_submenu(&mut defs, chars, current);
     defs
 }
@@ -638,6 +653,24 @@ fn tray_menu_defs(
 struct CharacterEntry {
     id: String,
     display_name: String,
+}
+
+/// config 里声明了联动的 Agent 时，在自定义命令之后插入「Agent 联动」子菜单，每个 Agent 一个开关
+fn agent_link_submenu() -> Option<MenuItemDef> {
+    let children: Vec<MenuItemDef> = agent_link::agents()
+        .iter()
+        .map(|agent| {
+            check(
+                &format!("{MENU_AGENT_PREFIX}{}", agent.key),
+                &agent.name,
+                agent_link::is_enabled(&agent.key),
+            )
+        })
+        .collect();
+    (!children.is_empty()).then(|| MenuItemDef::Submenu {
+        label: "Agent 联动".to_string(),
+        children,
+    })
 }
 
 /// 有多个角色时在「退出」前插入「角色」子菜单，当前角色带「✓」前缀
@@ -1037,6 +1070,48 @@ impl App {
         }
     }
 
+    /// 开关一个 Agent 的联动并重建托盘菜单刷新勾选态；右键菜单每次弹出前都会重建
+    fn toggle_agent_link(&mut self, key: &str) {
+        let value = agent_link::with_enabled(
+            config::get(agent_link::KEY).as_ref(),
+            key,
+            !agent_link::is_enabled(key),
+        );
+        config::set(agent_link::KEY, value);
+        // 重新打开时从头对上事件文件，之前的状态不带回来说
+        self.agent_states.remove(key);
+        let settings = SettingsSnapshot::from_config();
+        if let Some(tray) = &self.tray
+            && let Ok(menu) = build_tray_menu(
+                autostart::is_enabled(),
+                &self.characters,
+                &self.current_character,
+                &settings,
+            )
+        {
+            tray.set_menu(Some(Box::new(menu)));
+        }
+    }
+
+    /// Agent 的状态变了：该说的时候说一句，开始干活时再播一段动画
+    fn on_agent_event(&mut self, key: &str, name: &str, event: &agent_link::Event) {
+        let previous = self.agent_states.insert(key.to_string(), event.state);
+        let Some(notice) = agent_link::notice(previous, event) else {
+            return;
+        };
+        log::debug!("Agent {key} 进入 {:?}：{notice:?}", event.state);
+        if notice == agent_link::Notice::Started
+            && let Some(pet) = self.pets.first_mut()
+        {
+            // 从 events 类里挑一段来播
+            let clips = self.lib.clips_in_category("events");
+            if let Some(clip) = clips.get((anim::rand_u64() % clips.len().max(1) as u64) as usize) {
+                pet.trigger_clip(&clip.0);
+            }
+        }
+        self.notify(agent_link::line(name, event, notice));
+    }
+
     /// 切换开机自启并重建两处菜单刷新勾选态
     fn toggle_autostart(&mut self) {
         let ok = if autostart::is_enabled() {
@@ -1277,6 +1352,9 @@ impl App {
             _ if let Some(rest) = id.strip_prefix(MENU_PET_SET_PREFIX) => {
                 self.apply_pet_setting(rest);
             }
+            _ if let Some(key) = id.strip_prefix(MENU_AGENT_PREFIX) => {
+                self.toggle_agent_link(key);
+            }
             _ if let Some(rest) = id.strip_prefix(MENU_COMMAND_PREFIX) => {
                 if let Some(command) = custom_menu::command_for(rest) {
                     custom_menu::run(&command.command);
@@ -1409,6 +1487,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.on_screen_looked(event_loop, task, result);
             }
             UserEvent::KeysLoaded { deepseek, ai } => self.on_keys_loaded(deepseek, ai),
+            UserEvent::AgentEvent { key, name, event } => self.on_agent_event(&key, &name, &event),
             UserEvent::ChatDelta { request, text } => self.on_chat_delta(request, &text),
             UserEvent::ChatDone { request, result } => self.on_chat_done(request, result),
             UserEvent::BalanceChecked { manual, result } => self.on_balance_checked(manual, result),
@@ -2467,6 +2546,40 @@ fn main() {
 
     let proxy = event_loop.create_proxy();
 
+    // Agent 联动：后台线程盯着各个打开了的事件文件，读到事件就送回主线程。每拍重新看一遍开关，菜单里改完就生效
+    {
+        let proxy = proxy.clone();
+        std::thread::spawn(move || {
+            let mut tails: std::collections::HashMap<String, agent_link::Tail> =
+                std::collections::HashMap::new();
+            loop {
+                std::thread::sleep(AGENT_POLL_INTERVAL);
+                for agent in agent_link::agents() {
+                    if !agent_link::is_enabled(&agent.key) {
+                        // 关着的时候不盯着；再打开时当作新文件从头对上
+                        tails.remove(&agent.key);
+                        continue;
+                    }
+                    let tail = tails.entry(agent.key.clone()).or_default();
+                    match tail.poll(&agent.path) {
+                        Ok(events) => {
+                            for event in events {
+                                let _ = proxy.send_event(UserEvent::AgentEvent {
+                                    key: agent.key.clone(),
+                                    name: agent.name.clone(),
+                                    event,
+                                });
+                            }
+                        }
+                        // 文件还不存在是常态，等它出现
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => log::debug!("读取 {} 的事件文件失败：{e}", agent.name),
+                    }
+                }
+            }
+        });
+    }
+
     // 读系统钥匙串、把配置里明文写着的 API Key 搬进去：可能弹出系统的授权框，放到后台线程，不挡界面
     {
         let proxy = proxy.clone();
@@ -2585,6 +2698,7 @@ fn main() {
         ctx_menu,
         tray,
         menu_target: None,
+        agent_states: std::collections::HashMap::new(),
         spawned_initial: false,
         idle_clip,
         idle_frames,

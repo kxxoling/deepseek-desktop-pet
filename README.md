@@ -47,6 +47,7 @@ Linux `$XDG_CONFIG_HOME/ds-pet/config.json`。写坏的文件会被改名为 `co
 | `pet_positions` | `[]` | 每只宠物的位置存档，程序自己写 |
 | `pet_settings` | `[]` | 每只宠物各自的上面六项，顺序与 `pet_positions` 一致，程序自己写；在宠物身上右键改设置只影响那一只，托盘菜单里改的是所有宠物与新增宠物的默认值 |
 | `custom_menu_items` | `[]` | 自定义命令，每项 `{"label": "名字", "command": "命令行"}`，列在菜单的「设置」与「退出」之间；命令经系统 shell 执行（`/bin/sh -c`，Windows 为 `cmd /C`），以当前用户身份运行，最多 20 项 |
+| `agent_link` | 空 | Agent 联动：`{"custom_agents": [{"key": "gemini", "name": "Gemini CLI", "path": "~/.gemini/pet-events.jsonl"}], "enabled": ["gemini"]}`，最多 8 个；桌宠只读监听每个 JSON Lines 事件文件，Agent 开始干活、需要确认、出错、干完时宠物说一句，默认全部关闭，声明后在菜单的「Agent 联动」里打开。每行写成 `{"state": "working"}`（六种状态：`thinking`、`working`、`attention`、`error`、`idle`、`sleeping`），或 `{"event": "PreToolUse", "tool": "bash"}`（事件名与 Claude Code hooks 同名） |
 | `todos` | `[]` | 待办，每项 `{"text": "要做的事", "at": "2026-05-01 09:00"}`；`at` 也接受 `09:00`（今天，已过则明天）与 `+90m` / `+2h` / `+3d` |
 | `todo_reminders` | `true` | 到点用气泡提醒并朗读，提醒过的待办从列表里移除 |
 | `festival_reminders` | `true` | 每天早上九点遇到节日说一句祝福 |
