@@ -33,6 +33,10 @@ SOFTWARE.
 
 SIL Open Font License 1.1
 
+## Open-Meteo
+
+天气数据来自 [Open-Meteo.com](https://open-meteo.com/)（CC BY 4.0），程序在报天气时随气泡注明出处。
+
 ## Rust 依赖
 
 传递依赖的许可以 `Cargo.lock` 中各 crate 自带的许可证声明为准；
