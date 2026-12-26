@@ -81,6 +81,28 @@ pub fn set_window_level(window: &Window, level: winit::window::WindowLevel) {
     }
 }
 
+/// 读取窗口当前是否在置顶层；平台不支持读取时返回 `None`
+pub fn window_is_topmost(window: &Window) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_app_kit::NSFloatingWindowLevel;
+        with_ns_window(window, |w| w.level() >= NSFloatingWindowLevel)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, WS_EX_TOPMOST,
+        };
+        let style = unsafe { GetWindowLongPtrW(windows_layered::hwnd(window)?, GWL_EXSTYLE) };
+        Some(style & WS_EX_TOPMOST.0 as isize != 0)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = window;
+        None
+    }
+}
+
 /// 全局鼠标位置换算到窗口本地坐标（逻辑像素，左上原点）。
 /// 仅 macOS 需要（穿透切换后窗口收不到事件）；Windows ULW 命中由系统处理
 pub fn global_mouse_local(window: &Window) -> Option<(f64, f64)> {
