@@ -24,6 +24,7 @@ mod positions;
 mod render;
 mod selftalk;
 mod text;
+mod topmost;
 mod tray;
 mod tts;
 mod window;
@@ -84,6 +85,8 @@ struct App {
     pets_hidden: bool,
     /// 全屏自动隐藏的上次检测时刻（2 秒轮询一次）
     fullscreen_check_at: Instant,
+    /// 置顶看门狗的上次检查时刻；启动后第一轮主循环即检查
+    topmost_check_at: Option<Instant>,
     /// 当前显示的气泡窗口（一次最多一个；后续消息进队列排队）
     bubble: Option<crate::bubble_window::BubbleWindow>,
     /// 气泡消息队列，每条带上来源宠物的窗口 id，展示时据此定位
@@ -269,8 +272,8 @@ impl SettingsSnapshot {
     }
 }
 
-/// 不透明度档位（步进 10%）
-const OPACITY_LEVELS: [u32; 6] = [100, 90, 80, 70, 60, 50];
+/// 不透明度档位（步进 10%，下限与 `config::OPACITY_MIN` 一致）
+const OPACITY_LEVELS: [u32; 10] = [100, 90, 80, 70, 60, 50, 40, 30, 20, 10];
 /// 播放速率档位（步进 0.25）
 const SPEED_LEVELS: [u32; 5] = [100, 125, 150, 175, 200];
 /// 省电开启时的闲置秒数（关闭为 0）
@@ -442,7 +445,7 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
     }
 }
 
-/// 托盘菜单（无「关闭这只」：托盘不指向具体窗口）
+/// 托盘菜单（无「关闭这只」：托盘不指向具体窗口；显隐针对全部桌宠，所以保留）
 fn tray_menu_defs(
     autostart_on: bool,
     chars: &[CharacterEntry],
@@ -451,6 +454,7 @@ fn tray_menu_defs(
 ) -> Vec<MenuItemDef> {
     let mut defs = vec![
         item(MENU_NEW, "新增一只"),
+        item(MENU_HIDE, "隐藏桌宠"),
         item(MENU_LOGS, "打开日志文件夹"),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
         settings_submenu(settings),
@@ -1301,6 +1305,8 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
 
+        self.enforce_topmost(now);
+
         // 隐藏时不播动画、不算物理，只保留菜单能点
         let mut deadline = now + POLL_TICK;
         if !self.pets_hidden {
@@ -1323,6 +1329,26 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 impl App {
+    /// 定期确认宠物窗口还在置顶层，被别的程序压下去或改掉层级就重新置顶；隐藏期间不动窗口
+    fn enforce_topmost(&mut self, now: Instant) {
+        if !topmost::due(self.topmost_check_at, now) {
+            return;
+        }
+        self.topmost_check_at = Some(now);
+        if self.pets_hidden {
+            return;
+        }
+        for pet in &mut self.pets {
+            if topmost::needs_restore(platform::window_is_topmost(&pet.window)) {
+                platform::set_window_level(&pet.window, winit::window::WindowLevel::AlwaysOnTop);
+                // Windows 上改层级会重写窗口样式，随即把当前帧重新提交一次
+                #[cfg(target_os = "windows")]
+                pet.render();
+                log::info!("宠物窗口不在置顶层，已重新置顶");
+            }
+        }
+    }
+
     /// 气泡统一入口：消息入队，当前气泡关闭后由事件循环按优先级取出显示
     fn show_bubble(&mut self, pet_id: WindowId, content: crate::bubble::BubbleContent) {
         self.bubble_queue.push(content.priority, (pet_id, content));
@@ -1510,6 +1536,7 @@ fn main() {
         current_character: current,
         pets_hidden: false,
         fullscreen_check_at: Instant::now(),
+        topmost_check_at: None,
         bubble: None,
         bubble_queue: crate::bubble::BubbleQueue::new(),
         gpu,
@@ -1585,9 +1612,9 @@ mod tests {
         let tray_defs = tray_menu_defs(false, &[], "shenshen", &snap());
         let mut tray = Vec::new();
         collect_ids(&tray_defs, &mut tray);
-        // 顶层：右键八项、托盘五项（都含自启与设置，只有右键含回旋）；这里统计的是全部层级，「设置」子树贡献 41 项（不透明度 6 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6）
-        assert_eq!(ctx.len(), 48);
-        assert_eq!(tray.len(), 45);
+        // 顶层：右键八项、托盘六项（都含新增、显隐、自启与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 45 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6）
+        assert_eq!(ctx.len(), 52);
+        assert_eq!(tray.len(), 50);
         assert!(ctx.contains(&MENU_CLOSE));
         assert!(!tray.contains(&MENU_CLOSE));
         for id in [MENU_NEW, MENU_LOGS, MENU_EXIT] {
@@ -1685,13 +1712,13 @@ mod tests {
 
     #[test]
     fn character_submenu_only_with_multiple() {
-        // 单角色不出现子菜单，结构不变（右键 8 项、托盘 5 项，都含自启与设置）
+        // 单角色不出现子菜单，结构不变（右键 8 项、托盘 6 项，都含自启与设置）
         let one = [char_entry("shenshen", "shenshen")];
         assert_eq!(
             context_menu_defs(&[], false, &one, "shenshen", &snap()).len(),
             8
         );
-        assert_eq!(tray_menu_defs(false, &one, "shenshen", &snap()).len(), 5);
+        assert_eq!(tray_menu_defs(false, &one, "shenshen", &snap()).len(), 6);
         // 双角色：在「退出」前插入「角色」子菜单，当前角色的一项带「✓」前缀
         let two = [
             char_entry("shenshen", "申申"),
