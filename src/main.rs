@@ -14,7 +14,11 @@ mod autostart;
 mod bubble;
 mod bubble_window;
 mod character;
+mod chime;
 mod config;
+mod divination;
+mod festival;
+mod http;
 mod input;
 mod library;
 mod logging;
@@ -22,8 +26,11 @@ mod physics;
 mod platform;
 mod positions;
 mod render;
+mod schedule;
 mod selftalk;
 mod text;
+mod todo;
+mod topmost;
 mod tray;
 mod tts;
 mod window;
@@ -84,6 +91,8 @@ struct App {
     pets_hidden: bool,
     /// 全屏自动隐藏的上次检测时刻（2 秒轮询一次）
     fullscreen_check_at: Instant,
+    /// 置顶看门狗的上次检查时刻；启动后第一轮主循环即检查
+    topmost_check_at: Option<Instant>,
     /// 当前显示的气泡窗口（一次最多一个；后续消息进队列排队）
     bubble: Option<crate::bubble_window::BubbleWindow>,
     /// 气泡消息队列，每条带上来源宠物的窗口 id，展示时据此定位
@@ -100,6 +109,16 @@ struct App {
     pending_restore: Vec<PendingRestore>,
     /// 上次写入存档的序列化结果；内容没变就不重写
     last_saved_positions: String,
+    /// 配置里的待办，到点的那些会被提醒
+    todos: Vec<todo::Todo>,
+    /// 定时功能上一次检查的时刻；为 `None` 表示启动后还没检查过，第一次检查只记时刻不触发
+    last_tick: Option<jiff::ZonedDateTime>,
+    /// 节日祝福的计时器，每天早上九点看一眼今天是不是节日
+    festival_timer: schedule::Timer,
+    /// config `custom_festivals` 里的自定义节日
+    custom_festivals: Vec<festival::Festival>,
+    /// 整点报时的计时器
+    chime_timer: schedule::Timer,
     last_pos_check: Instant,
     // muda::Menu 非 Send/Sync，用 Rc 即可（仅主线程使用）
     ctx_menu: std::rc::Rc<muda::Menu>,
@@ -131,6 +150,8 @@ const MENU_ANIM_PREFIX: &str = "app.anim.";
 const MENU_CHAR_PREFIX: &str = "app.char.";
 /// 黄金回旋菜单项
 const MENU_SPIN: &str = "app.spin";
+/// 每日一签菜单项
+const MENU_DIVINATION: &str = "app.divination";
 /// 设置菜单项 ID 前缀。开关项在它后面只接设置名；其余设置项接「设置名.值」，值是整数，免得 ID 里出现小数点
 const MENU_SET_PREFIX: &str = "app.set.";
 /// 隐藏/显示桌宠菜单项
@@ -206,6 +227,7 @@ fn base_context_defs(autostart_on: bool, settings: &SettingsSnapshot) -> Vec<Men
         item(MENU_HIDE, "隐藏桌宠"),
         item(MENU_CLOSE, "关闭这只"),
         item(MENU_SPIN, "黄金回旋"),
+        item(MENU_DIVINATION, "每日一签"),
         item(MENU_LOGS, "打开日志文件夹"),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
         settings_submenu(settings),
@@ -230,6 +252,9 @@ struct SettingsSnapshot {
     image_chance_level: usize,
     image_scale_level: usize,
     throw_level: usize,
+    todo_on: bool,
+    festival_on: bool,
+    chime_on: bool,
 }
 
 impl SettingsSnapshot {
@@ -265,12 +290,15 @@ impl SettingsSnapshot {
                 &physics::THROW_LEVELS.map(|(_, v)| v),
                 config::get_f64("throw_strength").unwrap_or(1.0),
             ),
+            todo_on: config::get_bool("todo_reminders").unwrap_or(true),
+            festival_on: config::get_bool("festival_reminders").unwrap_or(true),
+            chime_on: config::get_bool(chime::ENABLED_KEY).unwrap_or(false),
         }
     }
 }
 
-/// 不透明度档位（步进 10%）
-const OPACITY_LEVELS: [u32; 6] = [100, 90, 80, 70, 60, 50];
+/// 不透明度档位（步进 10%，下限与 `config::OPACITY_MIN` 一致）
+const OPACITY_LEVELS: [u32; 10] = [100, 90, 80, 70, 60, 50, 40, 30, 20, 10];
 /// 播放速率档位（步进 0.25）
 const SPEED_LEVELS: [u32; 5] = [100, 125, 150, 175, 200];
 /// 省电开启时的闲置秒数（关闭为 0）
@@ -438,11 +466,31 @@ fn settings_submenu(snap: &SettingsSnapshot) -> MenuItemDef {
                     },
                 ],
             },
+            MenuItemDef::Submenu {
+                label: "提醒".to_string(),
+                children: vec![
+                    check(
+                        &format!("{MENU_SET_PREFIX}todorem"),
+                        "待办提醒",
+                        snap.todo_on,
+                    ),
+                    check(
+                        &format!("{MENU_SET_PREFIX}festrem"),
+                        "节日提醒",
+                        snap.festival_on,
+                    ),
+                    check(
+                        &format!("{MENU_SET_PREFIX}chime"),
+                        "整点报时",
+                        snap.chime_on,
+                    ),
+                ],
+            },
         ],
     }
 }
 
-/// 托盘菜单（无「关闭这只」：托盘不指向具体窗口）
+/// 托盘菜单（无「关闭这只」：托盘不指向具体窗口；显隐针对全部桌宠，所以保留）
 fn tray_menu_defs(
     autostart_on: bool,
     chars: &[CharacterEntry],
@@ -451,6 +499,7 @@ fn tray_menu_defs(
 ) -> Vec<MenuItemDef> {
     let mut defs = vec![
         item(MENU_NEW, "新增一只"),
+        item(MENU_HIDE, "隐藏桌宠"),
         item(MENU_LOGS, "打开日志文件夹"),
         check(MENU_AUTOSTART, "开机自启", autostart_on),
         settings_submenu(settings),
@@ -926,6 +975,18 @@ impl App {
                 let on = !config::get_bool("tts_enabled").unwrap_or(false);
                 config::set("tts_enabled", on);
             }
+            "todorem" => {
+                let on = !config::get_bool("todo_reminders").unwrap_or(true);
+                config::set("todo_reminders", on);
+            }
+            "festrem" => {
+                let on = !config::get_bool("festival_reminders").unwrap_or(true);
+                config::set("festival_reminders", on);
+            }
+            "chime" => {
+                let on = !config::get_bool(chime::ENABLED_KEY).unwrap_or(false);
+                config::set(chime::ENABLED_KEY, on);
+            }
             "vol" => {
                 let Some(v) = percent else { return };
                 let pct = (v * 100.0).round() as i64;
@@ -1032,6 +1093,7 @@ impl App {
             MENU_SPIN => {
                 let _ = self.proxy.send_event(UserEvent::SpinPet);
             }
+            MENU_DIVINATION => self.report_daily_lot(),
             _ if let Some(rest) = id.strip_prefix(MENU_SET_PREFIX) => {
                 self.apply_setting(rest);
             }
@@ -1301,6 +1363,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
 
+        self.enforce_topmost(now);
+        self.fire_reminders();
+
         // 隐藏时不播动画、不算物理，只保留菜单能点
         let mut deadline = now + POLL_TICK;
         if !self.pets_hidden {
@@ -1323,6 +1388,150 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 impl App {
+    /// 定期确认宠物窗口还在置顶层，被别的程序压下去或改掉层级就重新置顶；隐藏期间不动窗口
+    fn enforce_topmost(&mut self, now: Instant) {
+        if !topmost::due(self.topmost_check_at, now) {
+            return;
+        }
+        self.topmost_check_at = Some(now);
+        if self.pets_hidden {
+            return;
+        }
+        for pet in &mut self.pets {
+            if topmost::needs_restore(platform::window_is_topmost(&pet.window)) {
+                platform::set_window_level(&pet.window, winit::window::WindowLevel::AlwaysOnTop);
+                // Windows 上改层级会重写窗口样式，随即把当前帧重新提交一次
+                #[cfg(target_os = "windows")]
+                pet.render();
+                log::info!("宠物窗口不在置顶层，已重新置顶");
+            }
+        }
+    }
+
+    /// 抽今天的签：右键菜单落在哪只宠物身上就由它来报，没有目标时由第一只报
+    fn report_daily_lot(&mut self) {
+        let is_alive = |id: WindowId| self.pets.iter().any(|p| p.id() == id);
+        let Some(speaker) = self
+            .menu_target
+            .filter(|id| is_alive(*id))
+            .or_else(|| self.pets.first().map(window::PetWindow::id))
+        else {
+            log::info!("没有宠物在场上，这支签抽不出来");
+            return;
+        };
+        let key = divination::day_key(&jiff::ZonedDateTime::now());
+        let Some(lot) = divination::lot_for(&key) else {
+            return;
+        };
+        let text = divination::compose(lot);
+        log::info!("每日一签：{}·{}", lot.rank, lot.title);
+        crate::tts::speak(&text);
+        self.show_bubble(
+            speaker,
+            crate::bubble::BubbleContent {
+                media: crate::bubble::BubbleMedia::Text(text),
+                duration_secs: 0.0,
+                priority: crate::bubble::Priority::High,
+            },
+        );
+    }
+
+    /// 定时功能的统一检查：以上一次检查到这次检查之间到期的为准，错过的不补发。第一次检查只记时刻
+    fn fire_reminders(&mut self) {
+        let now = jiff::ZonedDateTime::now();
+        let last = self.last_tick.replace(now.clone());
+        self.remind_todos(last.as_ref(), &now);
+        self.remind_festivals(last.as_ref(), &now);
+        self.chime(last.as_ref(), &now);
+    }
+
+    /// 跨过一个整点就报一次时：朗读，并在第一只宠物头上出气泡（没有宠物时只朗读）
+    fn chime(&mut self, last: Option<&jiff::ZonedDateTime>, now: &jiff::ZonedDateTime) {
+        if !self.chime_timer.due(last, now) {
+            return;
+        }
+        self.chime_timer.reschedule(now);
+        if !config::get_bool(chime::ENABLED_KEY).unwrap_or(false) {
+            return;
+        }
+        // 两次检查之间跨过的那个整点一定落在现在这个钟点里
+        let hour = chime::hour_of(now);
+        let line = chime::line(hour);
+        log::info!("整点报时：{line}");
+        crate::tts::speak(&line);
+        if let Some(speaker) = self.pets.first().map(window::PetWindow::id) {
+            self.show_bubble(
+                speaker,
+                crate::bubble::BubbleContent {
+                    media: crate::bubble::BubbleMedia::Text(line),
+                    duration_secs: chime::CHIME_SECS,
+                    priority: crate::bubble::Priority::High,
+                },
+            );
+        }
+    }
+
+    /// 到了早上的点就看今天有哪些节日，有就逐个说一句祝福；提醒关着或没有宠物可以说话时，这一轮直接跳过不补
+    fn remind_festivals(&mut self, last: Option<&jiff::ZonedDateTime>, now: &jiff::ZonedDateTime) {
+        if !self.festival_timer.due(last, now) {
+            return;
+        }
+        self.festival_timer.reschedule(now);
+        if !config::get_bool("festival_reminders").unwrap_or(true) {
+            return;
+        }
+        let Some(speaker) = self.pets.first().map(window::PetWindow::id) else {
+            return;
+        };
+        let today = festival::festivals_on(now.date(), &self.custom_festivals);
+        for f in today {
+            let line = festival::greeting(&f.name);
+            log::info!("节日提醒：{}", f.name);
+            crate::tts::speak(&line);
+            self.show_bubble(
+                speaker,
+                crate::bubble::BubbleContent {
+                    media: crate::bubble::BubbleMedia::Text(line),
+                    duration_secs: 0.0,
+                    priority: crate::bubble::Priority::Normal,
+                },
+            );
+        }
+    }
+
+    /// 到点的待办逐条提醒（气泡 + 朗读）并从配置里移除；提醒关着、没有待办或没有宠物可以说话时不动待办。
+    /// `last` 为 `None` 表示这是启动后的第一次检查，此时什么都不触发
+    fn remind_todos(&mut self, last: Option<&jiff::ZonedDateTime>, now: &jiff::ZonedDateTime) {
+        let Some(last) = last else {
+            return;
+        };
+        if self.todos.is_empty() || !config::get_bool("todo_reminders").unwrap_or(true) {
+            return;
+        }
+        let Some(speaker) = self.pets.first().map(window::PetWindow::id) else {
+            return;
+        };
+        let due = todo::take_due(&mut self.todos, last, now);
+        if due.is_empty() {
+            return;
+        }
+        config::set("todos", todo::to_value(&self.todos));
+        for text in due {
+            let line = todo::reminder_line(&text);
+            log::info!("待办提醒：{text}");
+            // 朗读与否跟随「朗读台词」开关，未开时只出气泡
+            crate::tts::speak(&line);
+            self.show_bubble(
+                speaker,
+                crate::bubble::BubbleContent {
+                    media: crate::bubble::BubbleMedia::Text(line),
+                    duration_secs: todo::REMINDER_SECS,
+                    priority: crate::bubble::Priority::High,
+                },
+            );
+        }
+    }
+
     /// 气泡统一入口：消息入队，当前气泡关闭后由事件循环按优先级取出显示
     fn show_bubble(&mut self, pet_id: WindowId, content: crate::bubble::BubbleContent) {
         self.bubble_queue.push(content.priority, (pet_id, content));
@@ -1510,6 +1719,7 @@ fn main() {
         current_character: current,
         pets_hidden: false,
         fullscreen_check_at: Instant::now(),
+        topmost_check_at: None,
         bubble: None,
         bubble_queue: crate::bubble::BubbleQueue::new(),
         gpu,
@@ -1527,6 +1737,22 @@ fn main() {
             .into(),
         pending_restore: Vec::new(),
         last_saved_positions: String::new(),
+        todos: todo::todos_from_value(config::get("todos").as_ref()),
+        last_tick: None,
+        festival_timer: schedule::Timer::new(
+            jiff::tz::TimeZone::system(),
+            schedule::Rule::Daily {
+                hour: festival::GREETING_HOUR,
+                minute: 0,
+            },
+            &jiff::ZonedDateTime::now(),
+        ),
+        custom_festivals: festival::custom_from_value(config::get("custom_festivals").as_ref()),
+        chime_timer: schedule::Timer::new(
+            jiff::tz::TimeZone::system(),
+            schedule::Rule::Hourly,
+            &jiff::ZonedDateTime::now(),
+        ),
         last_pos_check: Instant::now(),
         ctx_menu,
         tray,
@@ -1585,9 +1811,9 @@ mod tests {
         let tray_defs = tray_menu_defs(false, &[], "shenshen", &snap());
         let mut tray = Vec::new();
         collect_ids(&tray_defs, &mut tray);
-        // 顶层：右键八项、托盘五项（都含自启与设置，只有右键含回旋）；这里统计的是全部层级，「设置」子树贡献 41 项（不透明度 6 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6）
-        assert_eq!(ctx.len(), 48);
-        assert_eq!(tray.len(), 45);
+        // 顶层：右键九项、托盘六项（都含新增、显隐、自启与设置，只有右键含关闭这只与回旋）；这里统计的是全部层级，「设置」子树贡献 46 项（不透明度 10 + 速率 5 + 3 开关 + 声音 12 + 说话 9 + 玩法 6 + 提醒 3）
+        assert_eq!(ctx.len(), 56);
+        assert_eq!(tray.len(), 53);
         assert!(ctx.contains(&MENU_CLOSE));
         assert!(!tray.contains(&MENU_CLOSE));
         for id in [MENU_NEW, MENU_LOGS, MENU_EXIT] {
@@ -1673,6 +1899,9 @@ mod tests {
             image_chance_level: 1,
             image_scale_level: 1,
             throw_level: 1,
+            todo_on: true,
+            festival_on: true,
+            chime_on: false,
         }
     }
 
@@ -1685,22 +1914,22 @@ mod tests {
 
     #[test]
     fn character_submenu_only_with_multiple() {
-        // 单角色不出现子菜单，结构不变（右键 8 项、托盘 5 项，都含自启与设置）
+        // 单角色不出现子菜单，结构不变（右键 9 项、托盘 6 项，都含自启与设置）
         let one = [char_entry("shenshen", "shenshen")];
         assert_eq!(
             context_menu_defs(&[], false, &one, "shenshen", &snap()).len(),
-            8
+            9
         );
-        assert_eq!(tray_menu_defs(false, &one, "shenshen", &snap()).len(), 5);
+        assert_eq!(tray_menu_defs(false, &one, "shenshen", &snap()).len(), 6);
         // 双角色：在「退出」前插入「角色」子菜单，当前角色的一项带「✓」前缀
         let two = [
             char_entry("shenshen", "申申"),
             char_entry("test", "测试角色"),
         ];
         let defs = context_menu_defs(&[], false, &two, "test", &snap());
-        // 顺序：新增/隐藏/关闭/黄金回旋/日志/自启/设置/角色/退出
-        let MenuItemDef::Submenu { label, children } = &defs[7] else {
-            panic!("第八项应为角色子菜单");
+        // 顺序：新增/隐藏/关闭/黄金回旋/每日一签/日志/自启/设置/角色/退出
+        let MenuItemDef::Submenu { label, children } = &defs[8] else {
+            panic!("第九项应为角色子菜单");
         };
         assert_eq!(label, "角色");
         assert_eq!(children.len(), 2);
@@ -1713,7 +1942,7 @@ mod tests {
             unreachable!();
         };
         assert_eq!(label, "✓ 测试角色");
-        assert_eq!(defs.len(), 9);
+        assert_eq!(defs.len(), 10);
     }
 
     #[test]
@@ -1792,7 +2021,7 @@ mod tests {
     fn anim_submenu_appends_and_prefixes() {
         let defs = context_menu_defs(&["balance".to_string()], false, &[], "shenshen", &snap());
         // 基础八项之上插入「动画」子菜单
-        assert_eq!(defs.len(), 9);
+        assert_eq!(defs.len(), 10);
         let MenuItemDef::Submenu { label, children } = &defs[2] else {
             panic!("第三项应为动画子菜单");
         };
@@ -1805,7 +2034,7 @@ mod tests {
         // 没有子分类时不追加
         assert_eq!(
             context_menu_defs(&[], false, &[], "shenshen", &snap()).len(),
-            8
+            9
         );
     }
 
