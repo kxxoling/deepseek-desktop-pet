@@ -815,6 +815,7 @@ impl PetWindow {
         let _ = self.proxy.send_event(crate::UserEvent::PetAte {
             pet_id: self.id(),
             line: crate::selftalk::eat_line(&name, count),
+            path: path.to_path_buf(),
         });
     }
 
